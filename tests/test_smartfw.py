@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import json
+import os
 import socket
 import sqlite3
 import subprocess
@@ -11,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
-from smartfw import agent, chat, cli, config, investigate, llm, notify, pf, slackbot
+from smartfw import agent, chat, cli, config, investigate, llm, mac, notify, pf, slackbot
 from smartfw.collect import Flow, Process, parse_codesign, parse_nettop
 from smartfw.detect import Detector, app_key, scope
 from smartfw.store import Store
@@ -551,13 +552,16 @@ class ChatTests(Base):
         for name, args in (("search_events", {"text": "TMP", "hours": 0}), ("event_details", {"event_id": 1}),
                            ("activity_summary", {"hours": 9**6}), ("list_blocks", {}),
                            ("search_chat", {"text": "x"}), ("search_chat", {"text": ""}),
-                           ("program_info", {"program": "/tmp/x"}), ("live_connections", {})):
+                           ("program_info", {"program": "/tmp/x"}), ("live_connections", {}),
+                           ("mac_health", {}), ("mac_processes", {"sort": "memory"}), ("mac_crashes", {}),
+                           ("mac_command", {"command": "uptime"})):
             self.assertNotIn('"error"', box.call(name, json.dumps(args))[:9], name)
         for name, args in (("nope", "{}"), ("call", "{}"), ("__init__", "{}"), ("search_events", "[1]"),
                            ("search_events", "{bad"), ("event_details", '{"event_id":"x"}'),
                            ("event_details", "{}"), ("lookup_address", '{"address":"a;b"}'),
                            ("program_info", '{"program":"/etc/passwd"}'), ("offer_action", '{"action":"off","number":1}'),
                            ("offer_action", '{"action":"approve","number":99}'),
+                           ("mac_command", '{"command":"rm /tmp/x"}'), ("mac_command", '{"command":"ls \'"}'),
                            ("offer_block", '{"event_id":1,"block":"local_port"}')):
             self.assertIn("error", box.call(name, args)[:9], name)
         self.assertEqual(box.buttons, {})
@@ -659,6 +663,79 @@ class ChatTests(Base):
         say("what is up?")
         self.assertTrue(done.wait(5))
         self.assertEqual(calls[-1][1]["blocks"][0]["text"]["text"], "*Hi* &lt;!channel&gt; x (http://evil)")
+
+
+class MacTests(unittest.TestCase):
+    def test_only_harmless_commands_are_accepted(self):
+        for ok in ("uptime", "ls -lt /Applications", "du -xhd1 ~/Library", "/usr/bin/sw_vers", "last -5 reboot",
+                   "defaults read com.apple.dock autohide", "diskutil apfs list", "sysctl -n hw.memsize",
+                   "log show --last 5m --predicate 'process == \"kernel\"'", "networksetup -getinfo Wi-Fi",
+                   "mdfind -onlyin /Applications 'kMDItemFSSize > 5'", "system_profiler SPUSBDataType"):
+            self.assertTrue(mac.check(ok)[1][0].startswith("/"), ok)
+        for bad in ("", "rm -rf /tmp/x", "bash -c id", "ls", "ls relative", "defaults write com.apple.dock a b",
+                    "defaults read", "defaults read /Users/me/secret", "defaults delete com.apple.dock",
+                    "diskutil eraseDisk APFS x disk2", "diskutil apfs deleteVolume disk3s1", "sysctl -w a=1",
+                    "sysctl kern.x=1", "pmset sleepnow", "pmset -g pslog", "launchctl bootout system/x",
+                    "launchctl print system", "log erase", "log stream", "log show", "networksetup -setdnsservers Wi-Fi 1.1.1.1",
+                    "scutil --set HostName x", "tmutil delete /x", "csrutil disable", "fdesetup disable",
+                    "spctl --master-disable", "softwareupdate -i -a", "ifconfig en0 down", "codesign -s - /x",
+                    "socketfilterfw --setglobalstate off", "kmutil load", "ps -E", "cat /etc/hosts", "date 0101",
+                    "pkgutil --forget x", "mdfind -live x", "file -C /x", "networksetup", "uptime\nid"):
+            with self.assertRaises(ValueError, msg=bad):
+                mac.check(bad)
+
+    def test_run_filters_shortens_and_times_out(self):
+        self.assertIn("macOS", mac.run("sw_vers", "productname"))
+        self.assertNotIn("BuildVersion", mac.run("sw_vers", "productname"))
+        text = mac.run("sysctl kern hw net vm")
+        self.assertLess(len(text), 6000)
+        self.assertIn("lines left out", text)
+        self.assertIn("stopped after", mac.run("du /System", timeout=0.2))
+
+    def test_folder_sizes_come_biggest_first(self):
+        self.assertEqual(sorted(["9K\ta", "1.5G\tb", "du: denied", "20M\tc"], key=mac._size, reverse=True),
+                         ["1.5G\tb", "20M\tc", "9K\ta", "du: denied"])
+
+    def test_sandbox_blocks_writing_and_network(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(mac.COMMANDS, {
+                "touch": ("/usr/bin/touch", [".*"]), "nc": ("/usr/bin/nc", [".*"])}):
+            self.assertIn("not permitted", mac.run(f"touch {d}/x"))
+            self.assertEqual(os.listdir(d), [])
+            with socket.create_server(("127.0.0.1", 0)) as s:
+                self.assertIn("exit code", mac.run(f"nc -z 127.0.0.1 {s.getsockname()[1]}"))
+
+    def test_processes(self):
+        text = ("  10 1 50.0 2048 01:00 me /Applications/A B.app/Contents/MacOS/A B\n"
+                "  11 10 30.5 1024 01:00 me /Applications/A B.app/Contents/Frameworks/H.app/Contents/MacOS/H\n"
+                "  12 1 60,0 9000 1-02:00:00 root /usr/bin/x\n")
+        with mock.patch.object(mac, "_read", return_value=text):
+            top = mac.processes()["top"]
+            self.assertEqual((top[0]["program"], top[0]["cpu"], top[0]["processes"]), ("A B", 80.5, 2))
+            self.assertEqual(mac.processes("memory")["top"][0]["program"], "x")
+            self.assertEqual(mac.processes(name="a b.app")["matching"], 2)
+        self.assertRaises(ValueError, mac.processes, "args")
+
+    def test_crashes(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "My-App-2026-12-30-084509.ips").write_text(
+                '{"app_name":"My-App","bug_type":"309"}\n{"procPath":"/x","exception":{"type":"EXC","signal":"SIGSEGV"},'
+                '"usedImages":[{"path":"/x"},{"path":"/usr/lib/a"},{"path":"/opt/libcob.4.dylib"},{}]}')
+            (Path(d) / "junk-2026-12-30-084509.ips").write_text("not json")
+            old = Path(d) / "old-2020-12-30-084509.ips"
+            old.write_text("{}")
+            os.utime(old, (1, 1))
+            with mock.patch.object(mac, "REPORT_DIRS", (Path(d), Path(d) / "missing")):
+                got = mac.crashes()
+                self.assertEqual(got["by_program"], {"My-App": 1, "junk": 1})
+                self.assertEqual(mac.crashes("my-app")["latest"][0]["cause"], "EXC / SIGSEGV")
+                self.assertEqual(mac.crashes("my-app")["latest"][0]["libraries"], ["libcob.4.dylib"])
+                self.assertTrue(got["could_not_read"])
+
+    def test_health_survives_a_failing_part(self):
+        with mock.patch.object(mac, "_disk", side_effect=OSError):
+            h = mac.health()
+        self.assertIn("unavailable", h["disk"])
+        self.assertGreater(h["memory"]["total_gb"], 0)
 
 
 class StoreTests(unittest.TestCase):

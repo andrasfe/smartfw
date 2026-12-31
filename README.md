@@ -47,9 +47,17 @@ Adds buttons to alerts, and lets you type `status`, `events`, `filters`, `approv
 ### Asking questions
 
 Anything that is not a command is answered by the local model: "anything odd today?", "what is
-using the most data?", or, in an alert's thread, "what is this?". `./bin/smartfw ask "..."` does the
+using the most data?", or, in an alert's thread, "what is this?". It also answers questions about
+the Mac itself: "how is my Mac doing?", "why is it slow?", "what is filling the disk?", "what keeps
+crashing?", "which Bluetooth devices are connected?". `./bin/smartfw ask "..."` does the
 same in Terminal. The model can only look things up and offer buttons; nothing changes until you
 press one. Questions and answers pass through Slack, but the thinking happens on your Mac.
+
+For the Mac it can only read (`smartfw/mac.py`). It picks from a fixed list of commands whose arguments
+are checked; there is no shell, and nearly all run in a sandbox that cannot write files or reach the
+network. It sees file names and sizes, not file contents or program arguments. Its answers go to
+Slack, so they can include names of files, apps and devices. macOS keeps some folders (Mail, Messages)
+closed to it.
 
 `remember node on port 9229 is my dev server` saves a note. Notes guide both the answers and how
 future events are judged. Only you can save them, because automatic memory could be poisoned by
