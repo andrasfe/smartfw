@@ -44,6 +44,21 @@ Adds buttons to alerts, and lets you type `status`, `events`, `filters`, `approv
    Copy it (`xapp-`).
 4. Run `./bin/smartfw slack-control`, paste both, and send the two messages it shows in Slack.
 
+### Asking questions
+
+Anything that is not a command is answered by the local model: "anything odd today?", "what is
+using the most data?", or, in an alert's thread, "what is this?". `./bin/smartfw ask "..."` does the
+same in Terminal. The model can only look things up and offer buttons; nothing changes until you
+press one. Questions and answers pass through Slack, but the thinking happens on your Mac.
+
+`remember node on port 9229 is my dev server` saves a note. Notes guide both the answers and how
+future events are judged. Only you can save them, because automatic memory could be poisoned by
+text an attacker puts in a file or host name.
+
+How it keeps the model's context small (`smartfw/chat.py`): facts are looked up when needed and
+dropped after the answer, each thread is its own conversation, and older turns are condensed into a
+summary. `chat = false` in the settings turns the chatbot off.
+
 Only your Slack user, in that channel, is obeyed. Removing blocks from Slack also needs
 `./bin/smartfw enable-blocking --allow-slack-unblock`, because it means blocks can be removed
 without your password, including by other software running as you. `slack-control --off` undoes

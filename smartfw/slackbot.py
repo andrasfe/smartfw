@@ -1,14 +1,16 @@
-"""Control from Slack: buttons on alerts, and commands typed in the paired private channel.
+"""Control from Slack: buttons on alerts, and commands or questions in the paired private channel.
 
 Uses Slack's Socket Mode: this Mac opens an outgoing connection, so nothing listens for
-incoming ones. Only the paired user in the paired channel is obeyed, and a message can only
-select one of COMMANDS with numeric arguments.
+incoming ones. Only the paired user in the paired channel is obeyed. A message is one of COMMANDS
+with numeric arguments, a note to save, or a question for the chatbot, which cannot act by itself.
 """
 import base64
 import hashlib
+import html
 import json
 import logging
 import os
+import queue
 import re
 import secrets
 import socket
@@ -16,12 +18,14 @@ import ssl
 import struct
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from collections import deque
 from urllib.parse import urlparse
 
 from .config import APP_TOKEN, BOT_TOKEN, LAUNCHER, secret
+from .llm import LLMBadOutput, LLMUnavailable
 
 log = logging.getLogger("smartfw")
 API = "https://slack.com/api/"
@@ -29,7 +33,8 @@ PAIR_SECONDS = 600
 
 # name -> (fewest, most) numeric arguments
 COMMANDS = {"status": (0, 0), "events": (0, 1), "filters": (0, 0), "approve": (1, 10),
-            "reject": (1, 10), "unblock": (1, 10), "mute": (1, 1), "off": (0, 0)}
+            "reject": (1, 10), "unblock": (1, 10), "mute": (1, 1), "off": (0, 0),
+            "notes": (0, 0), "keep": (1, 1), "forget": (1, 1)}
 HELP = """status       is everything working?
 events 5     the last 5 events
 filters      proposed and active blocks
@@ -37,7 +42,10 @@ approve 7    apply block 7
 reject 7     decline block 7
 unblock 7    remove block 7
 off          remove all blocks
-mute 12      ignore the program behind event 12"""
+mute 12      ignore the program behind event 12
+remember ... save a note about your setup
+notes        your saved notes
+forget 3     delete note 3"""
 
 
 class SlackError(Exception):
@@ -223,6 +231,19 @@ def code_block(text):
     return {"type": "section", "text": {"type": "mrkdwn", "text": f"```{text}```", "verbatim": True}}
 
 
+def button(label, value, style=None, confirm=None):
+    b = {"type": "button", "action_id": value.replace(" ", "-"), "value": value,
+         "text": {"type": "plain_text", "text": label[:75]}}
+    if style:
+        b["style"] = style
+    if confirm:
+        b["confirm"] = {"title": {"type": "plain_text", "text": "Are you sure?"},
+                        "text": {"type": "plain_text", "text": confirm[:300]},
+                        "confirm": {"type": "plain_text", "text": "Yes"},
+                        "deny": {"type": "plain_text", "text": "Cancel"}}
+    return b
+
+
 def without_button(blocks, clicked, result):
     """The alert with the used buttons replaced by the outcome."""
     target = clicked["value"].split()[-1]
@@ -241,8 +262,88 @@ def without_button(blocks, clicked, result):
     return out[:50]
 
 
+def plain_text(text):
+    """What the user typed, without Slack's link markup and escaping."""
+    text = re.sub(r"<([^<>|]+)\|([^<>]+)>", r"\2", text)
+    return html.unescape(re.sub(r"<([^<>]+)>", r"\1", text)).strip()
+
+
+def answer_blocks(text, buttons=()):
+    """The model's answer in Slack's formatting. Links are never clickable and nothing is mentioned."""
+    text = escape(text)
+    text = re.sub(r"\[([^\]\n]+)\]\(([^)\s]+)\)", r"\1 (\2)", text)
+    text = re.sub(r"\*\*(.+?)\*\*", r"*\1*", text)
+    text = re.sub(r"^#+ +(.+)$", r"*\1*", text, flags=re.M)
+    text = re.sub(r"^( *)[-*] ", r"\1• ", text, flags=re.M)
+    parts = []
+    while text and len(parts) < 4:
+        cut = len(text) if len(text) <= 2900 else max(text.rfind("\n", 0, 2900), 1500)
+        parts.append(text[:cut])
+        text = text[cut:]
+    blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": p, "verbatim": True}} for p in parts]
+    if buttons:
+        blocks.append({"type": "actions", "block_id": "buttons-chat", "elements": list(buttons)})
+    return blocks
+
+
+class ChatWorker:
+    """Answers questions on its own thread, so the Slack connection never waits for the model."""
+
+    def __init__(self, cfg, make_store, bot_token, call=api, make_chat=None):
+        self.cfg, self.make_store, self.bot, self.call = cfg, make_store, bot_token, call
+        self.make_chat = make_chat
+        self.queue = queue.Queue(maxsize=5)
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def ask(self, channel, text, thread):
+        try:
+            self.queue.put_nowait((channel, text, thread))
+            return True
+        except queue.Full:
+            return False
+
+    def close(self):
+        self.queue.put(None)
+
+    def _loop(self):
+        store = self.make_store()
+        store.run("DELETE FROM chat WHERE ts<?", time.time() - 90 * 86400)
+        if self.make_chat:
+            chat = self.make_chat(store)
+        else:
+            from .chat import Chat      # chat imports this module
+            chat = Chat(self.cfg, store)
+        while (job := self.queue.get()) is not None:
+            try:
+                self._answer(store, chat, *job)
+            except Exception:       # one bad question must not end the chat
+                log.exception("chat error")
+
+    def _answer(self, store, chat, channel, text, thread):
+        extra = {"thread_ts": thread} if thread else {}
+        ts = self.call("chat.postMessage", self.bot, channel=channel, text="Looking into it…", **extra)["ts"]
+        row = None
+        try:
+            answer, buttons, row = chat.answer(text, thread)
+        except (LLMUnavailable, LLMBadOutput) as e:
+            log.warning("chat failed: %s", e)
+            answer, buttons = f"My local AI is not available: {str(e)[:200]}\n\nCommands still work: type help.", []
+        except Exception:
+            log.exception("chat error")
+            answer, buttons = "Something went wrong while answering. The log has the details.", []
+        self.call("chat.update", self.bot, channel=channel, ts=ts, text=escape(answer[:200]),
+                  blocks=answer_blocks(answer, buttons))
+        if row:
+            store.run("UPDATE chat SET slack_ts=? WHERE id=?", ts, row)
+            try:
+                chat.compact(store.one("SELECT conv FROM chat WHERE id=?", row)["conv"])
+            except (LLMUnavailable, LLMBadOutput) as e:
+                log.warning("could not condense the conversation: %s", e)
+
+
 class Listener:
-    def __init__(self, store, bot_token, app_token, call=api, run=run_command, connect=WebSocket):
+    def __init__(self, store, bot_token, app_token, call=api, run=run_command, connect=WebSocket, ask=None):
+        self.ask = ask
         self.store, self.bot, self.app = store, bot_token, app_token
         self.call, self.run, self.connect = call, run, connect
         self.handled = deque(maxlen=200)
@@ -272,9 +373,10 @@ class Listener:
     def handle(self, kind, payload):
         if kind == "events_api":
             event = payload["event"]
-            if payload.get("event_id") in self.handled:
+            if (seen := payload.get("event_id")) in self.handled:
                 return
-            self.handled.append(payload.get("event_id"))
+            if seen:
+                self.handled.append(seen)
             if event.get("type") == "message" and not event.get("subtype") and not event.get("bot_id"):
                 self.message(event)
         elif kind == "interactive" and payload.get("type") == "block_actions":
@@ -300,13 +402,24 @@ class Listener:
             return
         if not self.allowed(user, channel):
             return
+        text, thread = plain_text(text), event.get("thread_ts")
         command = parse_command(text)
         if command:
             log.info("from Slack: %s", " ".join(command))
             _, reply = self.run(command)
+        elif m := re.fullmatch(r"remember:?\s+(.+)", text, re.I | re.S):
+            # Saved exactly as the owner typed it, without the model in between.
+            self.store.add_note(m[1])
+            reply = "Noted. I will use this when judging events and answering questions."
+        elif text.lower() == "help":
+            reply = HELP + ("\n\nOr just ask a question." if self.ask else "")
+        elif self.ask and text:
+            if self.ask(channel, text, thread):
+                return
+            reply = "I still have several questions to answer. Please ask again in a moment."
         else:
-            reply = HELP if text.strip().lower() == "help" else "I only know these commands:\n\n" + HELP
-        self.say(channel, reply, event.get("thread_ts"))
+            reply = "I only know these commands:\n\n" + HELP
+        self.say(channel, reply, thread)
 
     def button(self, payload):
         channel, message = payload["channel"]["id"], payload["message"]
@@ -326,17 +439,19 @@ class Listener:
             self.say(channel, reply)
 
 
-def listen(make_store, stop):
+def listen(cfg, make_store, stop):
     """Stay connected for as long as control is set up. Runs in the agent."""
-    store, failures = make_store(), 0
+    store, failures, worker = make_store(), 0, None
     while not stop.is_set():
         bot, app = (secret(BOT_TOKEN), secret(APP_TOKEN)) if paired(store) else ("", "")
         if not (bot and app):
             stop.wait(5)
             continue
         started = time.time()
+        if worker is None and cfg.chat:
+            worker = ChatWorker(cfg, make_store, bot)
         try:
-            Listener(store, bot, app).session(stop.is_set)
+            Listener(store, bot, app, ask=worker and worker.ask).session(stop.is_set)
             failures = 0
         except Exception as e:      # keep trying whatever happens: this is a background thread
             failures = 1 if time.time() - started > 300 else failures + 1

@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
-from smartfw import agent, cli, config, investigate, llm, notify, pf, slackbot
+from smartfw import agent, chat, cli, config, investigate, llm, notify, pf, slackbot
 from smartfw.collect import Flow, Process, parse_codesign, parse_nettop
 from smartfw.detect import Detector, app_key, scope
 from smartfw.store import Store
@@ -250,7 +250,7 @@ esac
 
 class AnalystTests(Base):
     def analyst(self, reply, blocking="no", block=None):
-        def analyse(cfg, events):
+        def analyse(cfg, events, notes):
             if isinstance(reply, Exception):
                 raise reply
             return llm.parse(json.dumps(reply), {e["event_id"] for e in events})
@@ -514,16 +514,164 @@ class SlackControlTests(Base):
             pf.clear()
 
 
+class ChatTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.sent, self.script = [], []
+        self.eid = self.store.add_event(1, "d", "/tmp/x", 9, self.event())
+
+    def chat(self, *script, window=100_000):
+        self.script = list(script)
+
+        def complete(cfg, messages, tools, tool_choice, max_tokens):
+            self.sent.append((json.loads(json.dumps(messages)), tool_choice))
+            step = self.script.pop(0) if self.script else {"content": "ok"}
+            if isinstance(step, Exception):
+                raise step
+            return step, 0
+        return chat.Chat(self.cfg, self.store, complete, lambda cfg: window)
+
+    @staticmethod
+    def use(name, **args):
+        return {"content": "", "tool_calls": [{"id": "c", "type": "function", "function": {
+            "name": name, "arguments": json.dumps(args)}}]}
+
+    def test_tool_result_is_used_but_not_kept(self):
+        c = self.chat(self.use("search_events", text="tmp"), {"content": "<think>x</think>Found it"})
+        self.assertEqual(c.answer("q", conv="a")[0], "Found it")
+        self.assertIn(PUBLIC, self.sent[1][0][-1]["content"])
+        c.answer("again", conv="a")
+        history = self.sent[2][0]
+        self.assertEqual([m["role"] for m in history], ["system", "user", "assistant", "user"])
+        self.assertNotIn(PUBLIC, json.dumps(history))
+
+    def test_tools_all_work_and_bad_calls_are_harmless(self):
+        box = chat.Toolbox(self.cfg, self.store)
+        self.store.add_note("n")
+        for name, args in (("search_events", {"text": "TMP", "hours": 0}), ("event_details", {"event_id": 1}),
+                           ("activity_summary", {"hours": 9**6}), ("list_blocks", {}),
+                           ("search_chat", {"text": "x"}), ("search_chat", {"text": ""}),
+                           ("program_info", {"program": "/tmp/x"}), ("live_connections", {})):
+            self.assertNotIn('"error"', box.call(name, json.dumps(args))[:9], name)
+        for name, args in (("nope", "{}"), ("call", "{}"), ("__init__", "{}"), ("search_events", "[1]"),
+                           ("search_events", "{bad"), ("event_details", '{"event_id":"x"}'),
+                           ("event_details", "{}"), ("lookup_address", '{"address":"a;b"}'),
+                           ("program_info", '{"program":"/etc/passwd"}'), ("offer_action", '{"action":"off","number":1}'),
+                           ("offer_action", '{"action":"approve","number":99}'),
+                           ("offer_block", '{"event_id":1,"block":"local_port"}')):
+            self.assertIn("error", box.call(name, args)[:9], name)
+        self.assertEqual(box.buttons, {})
+
+    def test_answer_written_alongside_an_offer_is_kept(self):
+        looking = {**self.use("list_blocks"), "content": "Let me look."}
+        offer = {**self.use("offer_action", action="mute", number=1), "content": "Main answer."}
+        self.assertEqual(self.chat(looking, offer, {"content": "Press it."}).answer("q", conv="a")[0],
+                         "Main answer.\n\nPress it.")
+
+    def test_offers_change_nothing_until_pressed(self):
+        c = self.chat(self.use("offer_block", event_id=1, block="remote_host"),
+                      self.use("offer_note", note="x is mine"), {"content": "Press it"})
+        with mock.patch.object(pf, "protected_addresses", return_value=set()):
+            _, buttons, _ = c.answer("block it", conv="a")
+        self.assertEqual([b["value"] for b in buttons], ["approve 1", "keep 1"])
+        self.assertEqual(self.store.one("SELECT status FROM filters")["status"], "proposed")
+        self.assertEqual(self.store.notes_text(), "")
+        for b in buttons:
+            self.assertIsNotNone(slackbot.parse_command(b["value"]))
+
+    def test_alert_thread_brings_its_event(self):
+        self.store.queue_alert({"text": "a", "blocks": []}, [self.eid])
+        with mock.patch.object(notify, "desktop"):
+            notify.deliver(self.store, lambda s: lambda p: {"ok": True, "ts": "9.9"})
+        self.chat().answer("what is this?", thread="9.9")
+        self.assertIn('"remote_addr": "' + PUBLIC, self.sent[0][0][-1]["content"])
+        self.chat().answer("what is this?")
+        self.assertNotIn('"remote_addr"', self.sent[1][0][-1]["content"])
+
+    def test_conversations(self):
+        c = self.chat()
+        _, _, row = c.answer("apples")
+        first = c.conversation()
+        self.assertEqual(c.conversation(now=chat.time.time() + 3600), first)
+        self.assertNotEqual(c.conversation(now=chat.time.time() + 7 * 3600), first)
+        self.store.run("UPDATE chat SET slack_ts='5.5' WHERE id=?", row)
+        c.answer("follow-up", thread="5.5")
+        self.assertIn("apples", json.dumps(self.sent[-1][0]))
+        c.answer("unrelated", thread="6.6")
+        self.assertNotIn("apples", json.dumps(self.sent[-1][0]))
+
+    def test_long_conversation_is_condensed_and_stays_in_budget(self):
+        self.cfg.chat_context_tokens = 9000
+        c = self.chat()
+        for n in range(12):
+            c.answer(f"question {n} " + "word " * 300, conv="a")
+        self.script = [{"content": "SUMMARY of early talk"}]
+        self.assertTrue(c.compact("a"))
+        self.script = []
+        self.assertFalse(c.compact("a"))
+        c.answer("next", conv="a")
+        messages = self.sent[-1][0]
+        self.assertIn("SUMMARY of early talk", messages[0]["content"])
+        self.assertIn("question 11", json.dumps(messages))
+        self.assertNotIn("question 0 ", json.dumps(messages))
+        for messages, _ in self.sent:
+            self.assertLess(sum(c._tokens(m) for m in messages), 9000)
+
+    def test_old_tool_results_are_cleared_and_loop_ends(self):
+        self.cfg.chat_context_tokens = 5500
+        c = self.chat(*[self.use("search_events")] * 20)
+        with mock.patch.object(chat.Toolbox, "call", return_value="z" * 6000):
+            text, _, _ = c.answer("q", conv="a")
+        self.assertIn("another way", text)
+        self.assertEqual((len(self.sent), self.sent[-1][1]), (chat.MAX_ROUNDS, "none"))
+        self.assertIn(chat.CLEARED, json.dumps(self.sent[-1][0]))
+
+    def test_overflow_retries_smaller(self):
+        self.assertEqual(self.chat(llm.ContextOverflow("x"), {"content": "ok"}).answer("q", conv="a")[0], "ok")
+
+    def test_notes_reach_triage(self):
+        self.store.add_note("nc is my backup script")
+        got = []
+        agent.Analyst(self.cfg, self.store, lambda c, e, n: got.append(n) or {
+            "assessments": {}, "filters": [], "summary": ""}, set, lambda a: {}, blocking=lambda: "no").run_batch()
+        self.assertEqual(got, ["- nc is my backup script"])
+
+    def test_slack_round_trip(self):
+        calls, done = [], threading.Event()
+
+        def call(method, token, **body):
+            calls.append((method, body))
+            if method == "chat.update":
+                done.set()
+            return {"ts": "7.7"}
+        path = self.store.one("PRAGMA database_list")["file"]
+        worker = slackbot.ChatWorker(self.cfg, lambda: Store(path), "b", call, lambda s: chat.Chat(
+            self.cfg, s, lambda *a: ({"content": "**Hi** <!channel> [x](http://evil)"}, 0), lambda c: 9000))
+        self.addCleanup(worker.close)
+        self.store.set("slack_control", json.dumps({"user": "U1", "channel": "C1"}))
+        lis = slackbot.Listener(self.store, "b", "a", call=call, run=lambda c: (True, "ran"), ask=worker.ask)
+
+        def say(text, user="U1"):
+            lis.handle("events_api", {"event": {"type": "message", "user": user, "channel": "C1", "text": text}})
+        say("hello?", user="U2"), say("remember nc &amp; <http://a.b|a.b> are mine"), say("status")
+        self.assertEqual(self.store.notes_text(), "- nc & a.b are mine")
+        self.assertEqual(len(calls), 2)
+        say("what is up?")
+        self.assertTrue(done.wait(5))
+        self.assertEqual(calls[-1][1]["blocks"][0]["text"]["text"], "*Hi* &lt;!channel&gt; x (http://evil)")
+
+
 class StoreTests(unittest.TestCase):
     def test_database_from_first_version_is_upgraded(self):
         with tempfile.TemporaryDirectory() as d:
             db = sqlite3.connect(Path(d) / "t.db")
             db.execute("CREATE TABLE filters(id INTEGER PRIMARY KEY, ts REAL, event_id INTEGER, kind TEXT, "
                        "proto TEXT, addr TEXT, port INTEGER, reason TEXT, status TEXT)")
+            db.execute("CREATE TABLE outbox(id INTEGER PRIMARY KEY, ts REAL, payload TEXT, sent INTEGER)")
             db.close()
             for _ in range(2):
                 s = Store(Path(d) / "t.db")
-                self.assertEqual(s.rows("SELECT auto FROM filters"), [])
+                self.assertEqual(s.rows("SELECT auto FROM filters") + s.rows("SELECT slack_ts, events FROM outbox"), [])
                 s.db.close()
 
 

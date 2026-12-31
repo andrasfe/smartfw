@@ -12,7 +12,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import agent, config, investigate, llm, notify, pf, slackbot
+from . import agent, chat, config, investigate, llm, notify, pf, slackbot
 from .store import Store
 
 LABEL = "local.smartfw.agent"
@@ -158,6 +158,39 @@ def cmd_investigate(args, cfg):
     print("Opening Claude Code. The event details go to Anthropic, unlike the local AI's analysis.", flush=True)
     os.chdir(config.LAUNCHER.parent.parent)
     os.execv(command[0], command)
+
+
+def cmd_ask(args, cfg):
+    s = Store()
+    c = chat.Chat(cfg, s)
+    text, buttons, _ = c.answer(" ".join(args.question), conv="terminal")
+    print(text)
+    for b in buttons:
+        print(f"  -> {b['text']['text']}: smartfw {b['value']}")
+    c.compact("terminal")
+
+
+def cmd_notes(args, cfg):
+    rows = Store().rows("SELECT * FROM notes WHERE status='saved' ORDER BY id")
+    print("\n".join(f"{r['id']:>3}  {r['text']}" for r in rows) or "No notes.")
+
+
+def cmd_remember(args, cfg):
+    Store().add_note(" ".join(args.note))
+    print("Noted.")
+
+
+def cmd_keep(args, cfg):
+    s = Store()
+    if not s.run("UPDATE notes SET status='saved' WHERE id=? AND status='offered'", args.id).rowcount:
+        raise SystemExit(f"There is no offered note {args.id}.")
+    print("Saved: " + s.one("SELECT text FROM notes WHERE id=?", args.id)["text"])
+
+
+def cmd_forget(args, cfg):
+    if not Store().run("DELETE FROM notes WHERE id=?", args.id).rowcount:
+        raise SystemExit(f"There is no note {args.id}.")
+    print("Forgotten.")
 
 
 def cmd_mute(args, cfg):
@@ -312,6 +345,11 @@ def main(argv=None):
     add("run", cmd_run, "run in this terminal")
     add("status", cmd_status, "show health")
     add("events", cmd_events, "list recent events").add_argument("-n", "--limit", type=int, default=20)
+    add("ask", cmd_ask, "ask the chatbot a question").add_argument("question", nargs="+")
+    add("remember", cmd_remember, "save a note about your setup").add_argument("note", nargs="+")
+    add("notes", cmd_notes, "list your notes")
+    add("keep", cmd_keep, "save a note the chatbot offered").add_argument("id", type=int)
+    add("forget", cmd_forget, "delete a note").add_argument("id", type=int)
     add("investigate", cmd_investigate, "look into an event, or smartfw itself, with Claude Code").add_argument(
         "event_id", type=int, nargs="?")
     add("filters", cmd_filters, "list proposed and active blocks").add_argument("--all", action="store_true")

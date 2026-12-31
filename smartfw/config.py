@@ -48,6 +48,10 @@ class Config:
     # "suspicious" (everything the AI flags; expect wrong blocks) or "off"
     auto_block: str = "malicious"
     auto_block_max_hour: int = 10
+    # Chatbot in Slack
+    chat: bool = True
+    chat_context_tokens: int = 24000    # most to send per question; more is slower
+    chat_idle_hours: float = 6.0        # quiet time after which the channel starts a new conversation
     # Never offered as block targets, in addition to your gateway and DNS servers
     never_block: list = field(default_factory=list)
 

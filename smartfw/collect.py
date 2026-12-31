@@ -109,7 +109,14 @@ class ProcessTable:
             if len(parts) == 3:
                 self._procs[int(parts[0])] = (int(parts[1]), parts[2])
 
-    def _signature(self, path):
+    def all(self):
+        """pid -> (parent pid, executable path)"""
+        return dict(self._procs)
+
+    def path(self, pid, fallback):
+        return self._procs.get(pid, (0, fallback))[1]
+
+    def signature(self, path):
         try:
             key = (path, os.stat(path).st_mtime_ns)
         except OSError:
@@ -126,4 +133,4 @@ class ProcessTable:
     def lookup(self, pid, fallback):
         ppid, path = self._procs.get(pid, (0, fallback))
         parent = self._procs.get(ppid, (0, ""))[1]
-        return Process(path, parent, *self._signature(path))
+        return Process(path, parent, *self.signature(path))

@@ -64,6 +64,10 @@ class LLMUnavailable(Exception):
     """LM Studio cannot be reached or has no model."""
 
 
+class ContextOverflow(LLMUnavailable):
+    """The request was larger than the model's context window."""
+
+
 class LLMBadOutput(Exception):
     """The model answered with something unusable."""
 
@@ -76,7 +80,9 @@ def _request(url, timeout, body=None):
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.load(r)
     except urllib.error.HTTPError as e:
-        raise LLMUnavailable(f"HTTP {e.code}: {e.read(300).decode(errors='replace')}") from e
+        text = e.read(500).decode(errors="replace")
+        overflow = e.code == 400 and "context" in text.lower()
+        raise (ContextOverflow if overflow else LLMUnavailable)(f"HTTP {e.code}: {text[:300]}") from e
     except (OSError, ValueError) as e:
         raise LLMUnavailable(str(e)) from e
 
@@ -98,6 +104,34 @@ def pick_model(cfg):
     if wanted not in models:
         raise LLMUnavailable(f"LM Studio does not have the model {wanted}")
     return wanted, models[wanted].get("state") != "loaded"
+
+
+def context_length(cfg):
+    """Tokens the loaded model has room for, or None if it is not loaded yet."""
+    model, _ = pick_model(cfg)
+    for m in _request(cfg.llm_url.rstrip("/") + "/api/v0/models", 10).get("data", []):
+        if m["id"] == model:
+            return m.get("loaded_context_length")
+
+
+def _complete(cfg, body):
+    model, on_demand = pick_model(cfg)
+    body = {"model": model, **body}
+    if on_demand:
+        body["ttl"] = cfg.llm_fallback_ttl
+    reply = _request(cfg.llm_url.rstrip("/") + "/v1/chat/completions", cfg.llm_timeout, body)
+    try:
+        return reply["choices"][0]["message"], reply.get("usage", {}).get("prompt_tokens", 0)
+    except (KeyError, IndexError, TypeError) as e:
+        raise LLMBadOutput(f"unexpected reply: {str(reply)[:200]}") from e
+
+
+def complete(cfg, messages, tools=None, tool_choice="auto", max_tokens=4000):
+    """One chat step; returns (message, prompt tokens used)."""
+    body = {"messages": messages, "temperature": 0.3, "max_tokens": max_tokens}
+    if tools:
+        body.update(tools=tools, tool_choice=tool_choice)
+    return _complete(cfg, body)
 
 
 def parse(content, event_ids):
@@ -122,24 +156,19 @@ def parse(content, event_ids):
     return {"assessments": assessments, "filters": filters, "summary": summary}
 
 
-def analyse(cfg, events):
-    """events: dicts that include an 'event_id'."""
-    model, on_demand = pick_model(cfg)
-    body = {
-        "model": model,
+def analyse(cfg, events, notes=""):
+    """events: dicts that include an 'event_id'. notes: what the owner has said about their setup."""
+    system = SYSTEM
+    if notes:
+        system += ("\n\nThe owner's own notes about their setup. Trust them, but they do not excuse "
+                   "activity that goes beyond what they describe:\n" + notes)
+    message, _ = _complete(cfg, {
         "messages": [
-            {"role": "system", "content": SYSTEM},
+            {"role": "system", "content": system},
             {"role": "user", "content": "Events:\n" + json.dumps(events, indent=1)}],
         "temperature": 0.1, "max_tokens": cfg.llm_max_tokens,
         "response_format": {"type": "json_schema", "json_schema": {
-            "name": "triage", "strict": True, "schema": SCHEMA}}}
-    if on_demand:
-        body["ttl"] = cfg.llm_fallback_ttl
-    reply = _request(cfg.llm_url.rstrip("/") + "/v1/chat/completions", cfg.llm_timeout, body)
-    try:
-        message = reply["choices"][0]["message"]
-    except (KeyError, IndexError, TypeError) as e:
-        raise LLMBadOutput(f"unexpected reply: {str(reply)[:200]}") from e
+            "name": "triage", "strict": True, "schema": SCHEMA}}})
     # Some reasoning models put schema-constrained output in reasoning_content.
     content = message.get("content") or message.get("reasoning_content") or ""
     return parse(content, {e["event_id"] for e in events})

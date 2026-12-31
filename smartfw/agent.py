@@ -57,7 +57,7 @@ class Analyst:
             e["hostname"] = names.get(e["remote_addr"], "")
         scores = {r["id"]: r["score"] for r in rows}
         try:
-            result = self.analyse(self.cfg, events)
+            result = self.analyse(self.cfg, events, self.store.notes_text())
         except (llm.LLMUnavailable, llm.LLMBadOutput) as e:
             self._failed(events, rows, scores, e)
             return
@@ -85,7 +85,8 @@ class Analyst:
         if urgent:
             self.store.queue_alert(notify.alert(
                 "Unusual network activity (not AI-reviewed)", "AI analysis was not available.",
-                [(e, "unassessed", None, "Signals: " + "; ".join(e["signals"]), []) for e in urgent]))
+                [(e, "unassessed", None, "Signals: " + "; ".join(e["signals"]), []) for e in urgent]),
+                [e["event_id"] for e in urgent])
 
     def _finish(self, event_id, verdict, confidence, reason):
         self.store.run("UPDATE events SET status='done', verdict=?, confidence=?, reason=? WHERE id=?",
@@ -114,23 +115,15 @@ class Analyst:
             items.append((e, a["verdict"], a["confidence"], a["reason"], filters))
         if items:
             worst = "Malicious" if any(i[1] == "malicious" for i in items) else "Suspicious"
-            self.store.queue_alert(notify.alert(f"{worst} network activity", result["summary"], items))
+            self.store.queue_alert(notify.alert(f"{worst} network activity", result["summary"], items),
+                                   [i[0]["event_id"] for i in items])
 
     def _propose(self, event, request, protected, assessment, score):
         f = pf.make_filter(event, request["block"], protected, self.cfg.never_block)
         if f is None:
             log.info("filter %s for event %d not allowed", request["block"], event["event_id"])
             return None
-        same = self.store.one(
-            "SELECT id, status FROM filters WHERE kind=? AND proto=? AND addr=? AND port=? "
-            "AND status IN ('proposed','active')", f["kind"], f["proto"], f["addr"], f["port"])
-        if same:
-            f.update(id=same["id"], state="active" if same["status"] == "active" else "proposed")
-        else:
-            f.update(state="proposed", id=self.store.run(
-                "INSERT INTO filters(ts,event_id,kind,proto,addr,port,reason) VALUES(?,?,?,?,?,?,?)",
-                time.time(), event["event_id"], f["kind"], f["proto"], f["addr"], f["port"],
-                request["reason"]).lastrowid)
+        f["id"], f["state"] = self.store.propose_filter(event["event_id"], f, request["reason"])
         if f["state"] == "proposed" and self._may_auto_block(assessment, score):
             self._auto_block(f)
         return f
@@ -183,7 +176,7 @@ def run(cfg):
     stop = threading.Event()
     worker = threading.Thread(target=_analysis_loop, args=(cfg, stop), daemon=True)
     worker.start()
-    threading.Thread(target=slackbot.listen, args=(Store, stop), daemon=True).start()
+    threading.Thread(target=slackbot.listen, args=(cfg, Store, stop), daemon=True).start()
     left = (detector.learning_until - time.time()) / 60
     log.info("watching%s", f"; learning what is normal for {left:.0f} more min" if left > 0 else "")
     errors = 0

@@ -42,19 +42,6 @@ def endpoint(event):
     return f"{arrow} {event['remote_addr']}{host}, port {port}/{event['proto']}"
 
 
-def _button(label, value, style=None, confirm=None):
-    b = {"type": "button", "action_id": value.replace(" ", "-"), "value": value,
-         "text": {"type": "plain_text", "text": label[:75]}}
-    if style:
-        b["style"] = style
-    if confirm:
-        b["confirm"] = {"title": {"type": "plain_text", "text": "Are you sure?"},
-                        "text": {"type": "plain_text", "text": confirm[:300]},
-                        "confirm": {"type": "plain_text", "text": "Yes"},
-                        "deny": {"type": "plain_text", "text": "Cancel"}}
-    return b
-
-
 def alert(title, summary, items):
     """items: (event, verdict, confidence, reason, filters).
 
@@ -80,18 +67,18 @@ def alert(title, summary, items):
                 word = "Blocked automatically" if f["state"] == "blocked" else "Already blocked"
                 lines.append(f"🛡 *{word}:* {_escape(what)} (block {fid})")
                 commands.append(f"Undo: `{command('unblock %d' % fid)}`")
-                buttons.append(_button(f"Unblock {fid}", f"unblock {fid}", confirm=f"Allow {what} again?"))
+                buttons.append(slackbot.button(f"Unblock {fid}", f"unblock {fid}", confirm=f"Allow {what} again?"))
                 continue
             if f.get("error"):
                 lines.append(f"⚠️ Automatic block failed: {_escape(f['error'])}")
             lines.append(f"*Block {_escape(what)}?* (block {fid})")
             commands += [f"Approve: `{command('approve %d' % fid)}`", f"Reject: `{command('reject %d' % fid)}`"]
-            buttons += [_button(f"Block ({fid})", f"approve {fid}", "danger"),
-                        _button(f"Don't block ({fid})", f"reject {fid}")]
+            buttons += [slackbot.button(f"Block ({fid})", f"approve {fid}", "danger"),
+                        slackbot.button(f"Don't block ({fid})", f"reject {fid}")]
         if lines:
             blocks.append(_mrkdwn("\n".join(lines)))
         commands.append(f"Ask Claude: `{command('investigate %d' % eid)}`")
-        buttons.append(_button("Mute program", f"mute {eid}",
+        buttons.append(slackbot.button("Mute program", f"mute {eid}",
                                confirm=f"Never report {name} again, whatever it does?"))
         blocks.append({**_mrkdwn("\n".join(commands)), "block_id": f"typed-{eid}"})
         blocks.append({"type": "actions", "block_id": f"buttons-{eid}", "elements": buttons})
@@ -145,7 +132,7 @@ def deliver(store, make_sender=sender):
         try:
             if not send:
                 raise slackbot.SlackError("Slack is not set up")
-            send(payload)
+            reply = send(payload)
         except Exception as e:      # network, HTTP or setup problem: fall back to the desktop
             # Other exceptions may quote the webhook URL, which is a secret.
             log.warning("Slack alert %d not delivered: %s", row["id"],
@@ -156,4 +143,5 @@ def deliver(store, make_sender=sender):
             if time.time() - row["ts"] > 86400:
                 store.run("UPDATE outbox SET sent=-1 WHERE id=?", row["id"])
             continue
-        store.run("UPDATE outbox SET sent=1 WHERE id=?", row["id"])
+        # The message's id links a reply in its thread to the events it is about.
+        store.run("UPDATE outbox SET sent=1, slack_ts=? WHERE id=?", (reply or {}).get("ts"), row["id"])
