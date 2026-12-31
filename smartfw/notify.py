@@ -45,7 +45,7 @@ def alert(title, summary, items):
     blocks = [{"type": "header", "text": {"type": "plain_text", "text": title[:150]}}]
     if summary:
         blocks.append(_plain(summary))
-    for event, verdict, confidence, reason, filters in items[:12]:
+    for event, verdict, confidence, reason, filters in items[:8]:
         name = event["program"].rsplit("/", 1)[-1]
         sure = f" ({confidence} confidence)" if confidence else ""
         blocks.append({"type": "divider"})
@@ -54,6 +54,7 @@ def alert(title, summary, items):
             f"`{_escape(name)}` (pid {event['pid']}) {_escape(endpoint(event))}\n"
             f"`{_escape(event['program'])}` · signature: {_escape(event['signature'])}"))
         blocks.append(_plain(reason))
+        blocks.append(_mrkdwn(f"Ask Claude: `{command('investigate %d' % event['event_id'])}`"))
         for f in filters:
             if f["state"] in ("blocked", "active"):
                 word = "Blocked automatically" if f["state"] == "blocked" else "Already blocked"
@@ -65,8 +66,8 @@ def alert(title, summary, items):
                 f"{failed}*Block {_escape(describe(f))}?*\n"
                 f"Approve: `{command('approve %d' % f['id'])}`\n"
                 f"Reject: `{command('reject %d' % f['id'])}`"))
-    if len(items) > 12:
-        blocks.append(_plain(f"{len(items) - 12} more: run {command('events')}"))
+    if len(items) > 8:
+        blocks.append(_plain(f"{len(items) - 8} more: run {command('events')}"))
     return {"text": f"{title}: {summary}"[:300], "blocks": blocks[:50]}
 
 

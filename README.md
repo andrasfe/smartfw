@@ -37,6 +37,8 @@ AI flags; expect it to break things now and then) or `"off"`.
 |---|---|
 | `smartfw status` | Is everything working? |
 | `smartfw events` | Recent events with the AI's verdicts |
+| `smartfw investigate 12` | Look into event 12 with Claude Code on this Mac |
+| `smartfw investigate` | Find out what is wrong with smartfw itself |
 | `smartfw filters` | Proposed and active blocks |
 | `smartfw approve 7` | Apply block 7 |
 | `smartfw reject 7` | Decline it, and stop reporting that program and destination |
@@ -72,6 +74,8 @@ connections from the internet, network sweeps, port scans, and large uploads.
 - Activity goes only to LM Studio on this Mac; a non-local `llm_url` is refused unless you allow it.
   Alerts, which include program paths and addresses, go to Slack. Looking up host names sends the
   flagged addresses to your DNS server.
+- `smartfw investigate` is the exception: it sends the event, and what Claude reads while looking
+  into it, to Anthropic. It runs only when you start it, and Claude asks before changing anything.
 - If the AI is down, urgent events are still sent, marked as not reviewed. If Slack is down,
   alerts are retried for a day and shown as desktop notifications.
 

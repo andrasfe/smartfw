@@ -11,7 +11,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import agent, config, llm, notify, pf
+from . import agent, config, investigate, llm, notify, pf
 from .store import Store
 
 LABEL = "local.smartfw.agent"
@@ -142,6 +142,17 @@ def cmd_disable_blocking(args, cfg):
     print("All blocks and the firewall helper are removed. smartfw now only alerts.")
 
 
+def cmd_investigate(args, cfg):
+    if args.event_id is None:
+        prompt, name = investigate.HEALTH.format(rules=investigate.RULES), "smartfw health"
+    else:
+        prompt, name = investigate.event_prompt(Store(), args.event_id), f"smartfw event {args.event_id}"
+    command = investigate.claude_command(prompt, name)
+    print("Opening Claude Code. The event details go to Anthropic, unlike the local AI's analysis.", flush=True)
+    os.chdir(config.LAUNCHER.parent.parent)
+    os.execv(command[0], command)
+
+
 def cmd_mute(args, cfg):
     s = Store()
     ev = s.one("SELECT app FROM events WHERE id=?", args.event_id)
@@ -248,6 +259,8 @@ def main(argv=None):
     add("run", cmd_run, "run in this terminal")
     add("status", cmd_status, "show health")
     add("events", cmd_events, "list recent events").add_argument("-n", "--limit", type=int, default=20)
+    add("investigate", cmd_investigate, "look into an event, or smartfw itself, with Claude Code").add_argument(
+        "event_id", type=int, nargs="?")
     add("filters", cmd_filters, "list proposed and active blocks").add_argument("--all", action="store_true")
     add("approve", cmd_approve, "apply proposed blocks").add_argument("id", type=int, nargs="+")
     add("reject", cmd_reject, "decline proposed blocks").add_argument("id", type=int, nargs="+")

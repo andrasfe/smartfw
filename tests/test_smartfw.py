@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
-from smartfw import agent, cli, config, llm, notify, pf
+from smartfw import agent, cli, config, investigate, llm, notify, pf
 from smartfw.collect import Flow, Process, parse_codesign, parse_nettop
 from smartfw.detect import Detector, app_key, scope
 from smartfw.store import Store
@@ -354,6 +354,27 @@ class ModelTests(unittest.TestCase):
         for kw in ({}, {"llm_model": "zz"}):
             with self.assertRaises(llm.LLMUnavailable):
                 self.pick(**kw)
+
+
+class InvestigateTests(Base):
+    def test_event_prompt_and_command(self):
+        eid = self.store.add_event(1, "d", "/tmp/x", 9, self.event(program="/tmp/{rules}x"))
+        self.store.run("INSERT INTO filters(event_id,kind,proto,addr,port) VALUES(?,'remote_host','',?,0)", eid, PUBLIC)
+        prompt = investigate.event_prompt(self.store, eid)
+        self.assertIn("/tmp/{rules}x", prompt)
+        self.assertIn(f"all traffic with {PUBLIC}", prompt)
+        with mock.patch.object(investigate.shutil, "which", return_value="/bin/ls"):
+            command = investigate.claude_command(prompt, "n")
+        self.assertEqual(command[:4], ["/bin/ls", prompt, "--permission-mode", "manual"])
+        with self.assertRaises(SystemExit):
+            investigate.event_prompt(self.store, 999)
+
+    def test_alert_with_many_events_fits_slack_limit(self):
+        f = {"id": 1, "kind": "remote_host", "proto": "", "addr": PUBLIC, "port": 0, "state": "proposed"}
+        items = [({**self.event(), "event_id": n}, "suspicious", "low", "r", [f]) for n in range(20)]
+        blocks = notify.alert("T", "s", items)["blocks"]
+        self.assertLessEqual(len(blocks), 49)
+        self.assertIn("12 more", blocks[-1]["text"]["text"])
 
 
 class StoreTests(unittest.TestCase):
