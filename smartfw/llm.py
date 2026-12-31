@@ -82,14 +82,22 @@ def _request(url, timeout, body=None):
 
 
 def pick_model(cfg):
-    if cfg.llm_model:
-        return cfg.llm_model
-    models = _request(cfg.llm_url.rstrip("/") + "/api/v0/models", 10).get("data", [])
-    for m in models:
-        if m.get("state") == "loaded" and m.get("type") in ("llm", "vlm"):
-            return m["id"]
-    # Do not pick one ourselves: that could load tens of gigabytes unasked.
-    raise LLMUnavailable("no model is loaded in LM Studio (load one, or set llm_model)")
+    """Return (model id, whether LM Studio has to load it on demand)."""
+    models = {m["id"]: m for m in
+              _request(cfg.llm_url.rstrip("/") + "/api/v0/models", 10).get("data", [])}
+    wanted = cfg.llm_model
+    if not wanted:
+        for m in models.values():
+            if m.get("state") == "loaded" and m.get("type") in ("llm", "vlm"):
+                return m["id"], False
+        # Never choose a model to load ourselves: that could take tens of gigabytes unasked.
+        wanted = cfg.llm_fallback_model
+        if not wanted:
+            raise LLMUnavailable(
+                "no model is loaded in LM Studio (load one, or set llm_fallback_model)")
+    if wanted not in models:
+        raise LLMUnavailable(f"LM Studio does not have the model {wanted}")
+    return wanted, models[wanted].get("state") != "loaded"
 
 
 def parse(content, event_ids):
@@ -116,14 +124,17 @@ def parse(content, event_ids):
 
 def analyse(cfg, events):
     """events: dicts that include an 'event_id'."""
+    model, on_demand = pick_model(cfg)
     body = {
-        "model": pick_model(cfg),
+        "model": model,
         "messages": [
             {"role": "system", "content": SYSTEM},
             {"role": "user", "content": "Events:\n" + json.dumps(events, indent=1)}],
         "temperature": 0.1, "max_tokens": cfg.llm_max_tokens,
         "response_format": {"type": "json_schema", "json_schema": {
             "name": "triage", "strict": True, "schema": SCHEMA}}}
+    if on_demand:
+        body["ttl"] = cfg.llm_fallback_ttl
     reply = _request(cfg.llm_url.rstrip("/") + "/v1/chat/completions", cfg.llm_timeout, body)
     try:
         message = reply["choices"][0]["message"]

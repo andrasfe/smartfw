@@ -34,6 +34,8 @@ class Config:
     # LM Studio
     llm_url: str = "http://localhost:1234"
     llm_model: str = ""          # empty: whichever model is loaded
+    llm_fallback_model: str = "" # loaded on demand, only when no model is loaded
+    llm_fallback_ttl: int = 600  # seconds idle before LM Studio unloads it again
     llm_timeout: float = 300.0
     llm_max_tokens: int = 8000
     allow_remote_llm: bool = False

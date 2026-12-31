@@ -64,9 +64,13 @@ connections from the internet, network sweeps, port scans, and large uploads.
 
 Optional, in `~/.config/smartfw/config.toml`. All settings are in `smartfw/config.py`. For example:
 
-    llm_model = "qwen/qwen4-35b-a3b"    # default: whichever model is loaded
+    llm_fallback_model = "qwen/qwen4-35b-a3b"
     learning_minutes = 240
     report_score = 4                    # default 3; higher is quieter
     never_block = ["192.168.0.0/16"]
+
+By default smartfw uses whichever model is loaded. LM Studio unloads idle models, so set
+`llm_fallback_model`: it is loaded only when nothing else is, and unloaded after 10 idle minutes.
+Without it, analysis waits until you load a model. `llm_model` always uses that one model.
 
 Run `install` again after changing settings. Tests: `python3 -m unittest discover -s tests`

@@ -229,6 +229,21 @@ class AnalystTests(Base):
         llm.parse("<think>{x}</think>" + json.dumps(self.reply("benign")), {1})
 
 
+class ModelTests(unittest.TestCase):
+    def pick(self, loaded=(), **kw):
+        data = [{"id": i, "type": "llm", "state": "loaded" if i in loaded else "not-loaded"} for i in "abc"]
+        with mock.patch.object(llm, "_request", return_value={"data": data}):
+            return llm.pick_model(config.Config(**kw))
+
+    def test_choice(self):
+        self.assertEqual(self.pick(loaded="b", llm_fallback_model="a"), ("b", False))
+        self.assertEqual(self.pick(llm_fallback_model="a"), ("a", True))
+        self.assertEqual(self.pick(loaded="b", llm_model="c"), ("c", True))
+        for kw in ({}, {"llm_model": "zz"}):
+            with self.assertRaises(llm.LLMUnavailable):
+                self.pick(**kw)
+
+
 class NotifyTests(Base):
     def test_delivery_retry_and_escaping(self):
         got, status = [], [500]

@@ -34,7 +34,8 @@ def cmd_status(args, cfg):
         left = float(start) + cfg.learning_minutes * 60 - time.time()
         print("Baseline:  " + (f"learning, {left / 60:.0f} min left" if left > 0 else "learned"))
     try:
-        print(f"LM Studio: ready ({llm.pick_model(cfg)})")
+        model, on_demand = llm.pick_model(cfg)
+        print(f"LM Studio: ready ({model}{', loads when needed' if on_demand else ''})")
     except llm.LLMUnavailable as e:
         print(f"LM Studio: NOT available: {e}")
     print("Slack:     " + ("set up" if config.slack_webhook() else "NOT set up (run: smartfw slack)"))
@@ -168,7 +169,8 @@ def cmd_test(args, cfg):
                  "signals": ["first time this program has contacted the internet",
                              "program has only an ad-hoc signature"]})):
             s.add_event(time.time(), str(score), data["program"], score, data)
-        print(f"Asking {llm.pick_model(cfg)} ...")
+        model, on_demand = llm.pick_model(cfg)
+        print(f"Asking {model}{' (loading it first)' if on_demand else ''} ...")
         started = time.time()
         agent.Analyst(cfg, s).run_batch()
         print(f"Analysis took {time.time() - started:.0f}s")
