@@ -16,7 +16,8 @@ CREATE INDEX IF NOT EXISTS events_dedupe ON events(dedupe, ts);
 CREATE INDEX IF NOT EXISTS events_status ON events(status);
 CREATE TABLE IF NOT EXISTS filters(
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, event_id INTEGER, kind TEXT, proto TEXT,
-  addr TEXT, port INTEGER, reason TEXT, status TEXT DEFAULT 'proposed');
+  addr TEXT, port INTEGER, reason TEXT, status TEXT DEFAULT 'proposed',
+  auto INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS mutes(app TEXT, addr TEXT, port INTEGER, UNIQUE(app, addr, port));
 CREATE TABLE IF NOT EXISTS outbox(
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, payload TEXT, sent INTEGER DEFAULT 0);
@@ -32,6 +33,8 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
+        if "auto" not in {r["name"] for r in self.rows("PRAGMA table_info(filters)")}:
+            self.run("ALTER TABLE filters ADD COLUMN auto INTEGER DEFAULT 0")
 
     def rows(self, sql, *args):
         return self.db.execute(sql, args).fetchall()
@@ -58,6 +61,13 @@ class Store:
         return self.one(
             "SELECT 1 FROM mutes WHERE app=? AND (addr='' OR (addr=? AND port=?))",
             app, addr, port) is not None
+
+    def mute_event(self, event_id):
+        """Stop reporting this event's program for this event's destination."""
+        ev = self.one("SELECT app, data FROM events WHERE id=?", event_id)
+        e = json.loads(ev["data"])
+        self.run("INSERT OR IGNORE INTO mutes VALUES(?,?,?)", ev["app"], e["remote_addr"],
+                 e["remote_port"] or e["local_port"])
 
     def add_event(self, now, dedupe, app, score, data):
         return self.run("INSERT INTO events(ts,dedupe,app,score,data) VALUES(?,?,?,?,?)",

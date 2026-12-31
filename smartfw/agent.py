@@ -2,9 +2,7 @@
 import json
 import logging
 import os
-import re
 import socket
-import subprocess
 import threading
 import time
 
@@ -35,9 +33,10 @@ def reverse_dns(addresses, timeout=4):
 
 class Analyst:
     def __init__(self, cfg, store, analyse=llm.analyse, protected=pf.protected_addresses,
-                 resolve=reverse_dns):
+                 resolve=reverse_dns, block=pf.add, blocking=pf.installed):
         self.cfg, self.store = cfg, store
         self.analyse, self.protected, self.resolve = analyse, protected, resolve
+        self.block, self.blocking = block, blocking
         self.failures = 0
         self.retry_at = 0.0
 
@@ -109,14 +108,15 @@ class Analyst:
             filters = []
             if a["verdict"] != "unassessed":
                 for f in result["filters"]:
-                    if f["event_id"] == eid and (made := self._propose(e, f, protected)):
+                    if f["event_id"] == eid and \
+                            (made := self._propose(e, f, protected, a, scores[eid])):
                         filters.append(made)
             items.append((e, a["verdict"], a["confidence"], a["reason"], filters))
         if items:
             worst = "Malicious" if any(i[1] == "malicious" for i in items) else "Suspicious"
             self.store.queue_alert(notify.alert(f"{worst} network activity", result["summary"], items))
 
-    def _propose(self, event, request, protected):
+    def _propose(self, event, request, protected, assessment, score):
         f = pf.make_filter(event, request["block"], protected, self.cfg.never_block)
         if f is None:
             log.info("filter %s for event %d not allowed", request["block"], event["event_id"])
@@ -125,34 +125,44 @@ class Analyst:
             "SELECT id, status FROM filters WHERE kind=? AND proto=? AND addr=? AND port=? "
             "AND status IN ('proposed','active')", f["kind"], f["proto"], f["addr"], f["port"])
         if same:
-            return {**f, "id": same["id"]} if same["status"] == "proposed" else None
-        cur = self.store.run(
-            "INSERT INTO filters(ts,event_id,kind,proto,addr,port,reason) VALUES(?,?,?,?,?,?,?)",
-            time.time(), event["event_id"], f["kind"], f["proto"], f["addr"], f["port"],
-            request["reason"])
-        return {**f, "id": cur.lastrowid}
+            f.update(id=same["id"], state="active" if same["status"] == "active" else "proposed")
+        else:
+            f.update(state="proposed", id=self.store.run(
+                "INSERT INTO filters(ts,event_id,kind,proto,addr,port,reason) VALUES(?,?,?,?,?,?,?)",
+                time.time(), event["event_id"], f["kind"], f["proto"], f["addr"], f["port"],
+                request["reason"]).lastrowid)
+        if f["state"] == "proposed" and self._may_auto_block(assessment, score):
+            self._auto_block(f)
+        return f
 
+    def _may_auto_block(self, assessment, score):
+        """The AI alone is not enough: by default the fixed rules must agree it is urgent."""
+        if self.cfg.auto_block == "off" or self.blocking() == "no":
+            return False
+        if self.cfg.auto_block == "malicious" and not (
+                assessment["verdict"] == "malicious" and assessment["confidence"] == "high"
+                and score >= self.cfg.urgent_score):
+            return False
+        recent = self.store.one("SELECT count(*) n FROM filters WHERE auto=1 AND ts>?",
+                                time.time() - 3600)["n"]
+        return recent < self.cfg.auto_block_max_hour
 
-def boot_time():
-    out = subprocess.run(["/usr/sbin/sysctl", "-n", "kern.boottime"],
-                         capture_output=True, text=True).stdout
-    m = re.search(r"sec = (\d+)", out)
-    return int(m.group(1)) if m else 0
-
-
-def blocks_lapsed(store):
-    """pf forgets its rules at reboot, and restoring them needs sudo."""
-    active = store.one("SELECT count(*) n FROM filters WHERE status='active'")["n"]
-    return active if active and float(store.get("pf_applied", 0)) < boot_time() else 0
+    def _auto_block(self, f):
+        try:
+            self.block(f)
+        except pf.PfError as e:
+            log.error("automatic block %d failed: %s", f["id"], e)
+            f["error"] = str(e)
+            return
+        self.store.run("UPDATE filters SET status='active', auto=1, ts=? WHERE id=?",
+                       time.time(), f["id"])
+        f["state"] = "blocked"
+        log.info("blocked %s (filter %d)", pf.describe(f), f["id"])
 
 
 def _analysis_loop(cfg, stop):
     store = Store()
     analyst = Analyst(cfg, store)
-    if n := blocks_lapsed(store):
-        store.queue_alert(notify.notice(
-            f"smartfw: this Mac restarted, so {n} approved block(s) are no longer in force. "
-            f"Restore them with: {notify.command('apply')}"))
     next_delivery = 0.0
     while not stop.wait(1):
         try:

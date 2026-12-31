@@ -44,8 +44,20 @@ def cmd_status(args, cfg):
     unsent = s.one("SELECT count(*) n FROM outbox WHERE sent=0")["n"]
     print(f"Events:    {waiting} waiting for analysis; {unsent} alert(s) not yet sent to Slack")
     print(f"Filters:   {n.get('active', 0)} active, {n.get('proposed', 0)} waiting for your decision")
-    if lapsed := agent.blocks_lapsed(s):
-        print(f"WARNING:   {lapsed} block(s) lapsed at the last restart. Run: smartfw apply")
+    state = pf.installed()
+    if state == "no":
+        print("Blocking:  NOT set up, alerts only (run: smartfw enable-blocking)")
+        return
+    print("Blocking:  " + ("set up, automatic for: " + cfg.auto_block if state == "yes" else
+                           "helper is OUTDATED (run: smartfw enable-blocking)"))
+    saved = pf.saved_blocks()
+    if missing := [f for f in _active(s) if " ".join(pf.spec(f)) not in saved]:
+        print(f"WARNING:   not in force: filter(s) {', '.join(str(f['id']) for f in missing)}")
+    try:
+        if saved and not pf.live_rules().strip():
+            print("WARNING:   blocks are saved but not loaded; they are reloaded every 2 minutes")
+    except pf.PfError as e:
+        print(f"WARNING:   cannot read the loaded blocks: {e}")
 
 
 def cmd_events(args, cfg):
@@ -78,14 +90,10 @@ def _active(store):
 
 def cmd_approve(args, cfg):
     s = Store()
-    new = [_filter(s, i, "proposed", "rejected", "removed") for i in dict.fromkeys(args.id)]
-    for f in new:
-        print(f"Blocking {pf.describe(f)}")
-    pf.apply([*_active(s), *new])       # the database changes only if pf accepted the rules
-    for f in new:
-        s.run("UPDATE filters SET status='active' WHERE id=?", f["id"])
-    s.set("pf_applied", time.time())
-    print("Active.")
+    for f in [_filter(s, i, "proposed", "rejected", "removed") for i in dict.fromkeys(args.id)]:
+        pf.add(f)       # raises, leaving the database unchanged, unless pf accepted it
+        s.run("UPDATE filters SET status='active', auto=0 WHERE id=?", f["id"])
+        print(f"Blocked {pf.describe(f)}")
 
 
 def cmd_reject(args, cfg):
@@ -93,34 +101,45 @@ def cmd_reject(args, cfg):
     for i in args.id:
         f = _filter(s, i, "proposed")
         s.run("UPDATE filters SET status='rejected' WHERE id=?", i)
-        ev = s.one("SELECT app, data FROM events WHERE id=?", f["event_id"])
-        e = json.loads(ev["data"])
-        s.run("INSERT OR IGNORE INTO mutes VALUES(?,?,?)", ev["app"], e["remote_addr"],
-              e["remote_port"] or e["local_port"])
+        s.mute_event(f["event_id"])
         print(f"Rejected {i}. This program will not be reported again for this destination.")
 
 
 def cmd_unblock(args, cfg):
     s = Store()
-    _filter(s, args.id, "active")
-    pf.apply([f for f in _active(s) if f["id"] != args.id])
-    s.run("UPDATE filters SET status='removed' WHERE id=?", args.id)
-    s.set("pf_applied", time.time())
-    print("Unblocked.")
-
-
-def cmd_apply(args, cfg):
-    s = Store()
-    pf.apply(_active(s))
-    s.set("pf_applied", time.time())
-    print("Rules now loaded in pf:\n" + (pf.live_rules() or "(none)"))
+    for i in args.id:
+        f = _filter(s, i, "active")
+        pf.remove(f)
+        s.run("UPDATE filters SET status='removed' WHERE id=?", i)
+        s.mute_event(f["event_id"])     # otherwise it could be blocked again automatically
+        print(f"Unblocked {pf.describe(f)}. This program will not be reported again for this destination.")
 
 
 def cmd_off(args, cfg):
     s = Store()
-    pf.apply([])
+    pf.clear()
     s.run("UPDATE filters SET status='removed' WHERE status='active'")
-    print("All smartfw blocks removed.")
+    print("All smartfw blocks removed. New ones can still be added automatically; "
+          "to stop that, run: smartfw disable-blocking")
+
+
+def cmd_enable_blocking(args, cfg):
+    print("Installing the firewall helper. macOS will ask for your password.")
+    pf.enable(getpass.getuser())
+    print("Installed. Checking that it really blocks (example.com, for a few seconds) ...")
+    pf.prove()
+    print(f"Blocking works. Automatic blocking: {cfg.auto_block}")
+
+
+def cmd_check_blocking(args, cfg):
+    pf.prove()
+    print("Blocking works.")
+
+
+def cmd_disable_blocking(args, cfg):
+    pf.disable()
+    Store().run("UPDATE filters SET status='removed' WHERE status='active'")
+    print("All blocks and the firewall helper are removed. smartfw now only alerts.")
 
 
 def cmd_mute(args, cfg):
@@ -172,7 +191,7 @@ def cmd_test(args, cfg):
         model, on_demand = llm.pick_model(cfg)
         print(f"Asking {model}{' (loading it first)' if on_demand else ''} ...")
         started = time.time()
-        agent.Analyst(cfg, s).run_batch()
+        agent.Analyst(cfg, s, blocking=lambda: "no").run_batch()     # never really block
         print(f"Analysis took {time.time() - started:.0f}s")
         for f in s.rows("SELECT * FROM filters"):
             print(f"AI asked to block {pf.describe(f)}: {f['reason']}")
@@ -211,7 +230,7 @@ def cmd_install(args, cfg):
 def cmd_uninstall(args, cfg):
     subprocess.run(["/bin/launchctl", "bootout", f"gui/{os.getuid()}/{LABEL}"], capture_output=True)
     PLIST.unlink(missing_ok=True)
-    print("Agent stopped and removed. Existing blocks stay until restart, or run: smartfw off")
+    print("Agent stopped and removed. Existing blocks stay. To remove them: smartfw disable-blocking")
 
 
 def main(argv=None):
@@ -230,15 +249,17 @@ def main(argv=None):
     add("status", cmd_status, "show health")
     add("events", cmd_events, "list recent events").add_argument("-n", "--limit", type=int, default=20)
     add("filters", cmd_filters, "list proposed and active blocks").add_argument("--all", action="store_true")
-    add("approve", cmd_approve, "apply proposed blocks (asks for sudo)").add_argument("id", type=int, nargs="+")
+    add("approve", cmd_approve, "apply proposed blocks").add_argument("id", type=int, nargs="+")
     add("reject", cmd_reject, "decline proposed blocks").add_argument("id", type=int, nargs="+")
-    add("unblock", cmd_unblock, "remove one active block").add_argument("id", type=int)
-    add("apply", cmd_apply, "reload active blocks, e.g. after a restart")
+    add("unblock", cmd_unblock, "remove active blocks (asks for your password)").add_argument("id", type=int, nargs="+")
+    add("enable-blocking", cmd_enable_blocking, "allow blocking, including automatic (asks for your password)")
+    add("check-blocking", cmd_check_blocking, "prove that blocking works, using example.com")
+    add("disable-blocking", cmd_disable_blocking, "remove all blocks and go back to alerts only")
     add("off", cmd_off, "remove all blocks")
     add("mute", cmd_mute, "ignore the program behind an event").add_argument("event_id", type=int)
     args = p.parse_args(argv)
     if os.geteuid() == 0:
-        raise SystemExit("Run smartfw as yourself, without sudo. It asks for sudo when it needs it.")
+        raise SystemExit("Run smartfw as yourself, without sudo. It asks for your password when it needs it.")
     try:
         return args.fn(args, config.load())
     except (config.ConfigError, pf.PfError, llm.LLMUnavailable) as e:

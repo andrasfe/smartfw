@@ -1,15 +1,24 @@
 """Block filters, enforced by macOS's built-in packet filter (pf).
 
-Rules go in the anchor com.apple/smartfw. The stock /etc/pf.conf already evaluates
-com.apple/*, so no system file has to be edited.
+Changes go through libexec/smartfw-pf, a small root-owned helper that keeps the list of blocks
+and restores it after a restart.
 """
 import ipaddress
+import plistlib
 import re
+import socket
 import subprocess
 import tempfile
+import time
+from pathlib import Path
 
-ANCHOR = "com.apple/smartfw"
-PFCTL = "/sbin/pfctl"
+SUDO = "/usr/bin/sudo"
+HELPER_SOURCE = Path(__file__).resolve().parent.parent / "libexec" / "smartfw-pf"
+HELPER = Path("/Library/PrivilegedHelperTools/smartfw-pf")
+BLOCKS = Path("/Library/Application Support/smartfw/blocks")
+SUDOERS = Path("/etc/sudoers.d/smartfw")
+DAEMON_LABEL = "local.smartfw.restore"
+DAEMON = Path(f"/Library/LaunchDaemons/{DAEMON_LABEL}.plist")
 
 
 class PfError(Exception):
@@ -58,54 +67,123 @@ def describe(f):
     return f"{f['proto']} traffic to {f['addr']} port {f['port']}"
 
 
-def render(filters):
-    lines = []
-    for f in filters:
-        if f["proto"] not in ("tcp", "udp", ""):
-            raise PfError(f"bad protocol {f['proto']!r}")
-        port = int(f["port"])
-        if f["kind"] == "local_port":
-            lines.append(f"block drop in quick proto {f['proto']} from any to any port {port}")
-            continue
-        addr = ipaddress.ip_address(f["addr"])      # raises on anything but a plain address
-        if f["kind"] == "remote_host":
-            lines += [f"block drop quick from any to {addr}", f"block drop quick from {addr} to any"]
-        else:
-            lines.append(f"block drop out quick proto {f['proto']} from any to {addr} port {port}")
-    return "".join(line + "\n" for line in lines)
+def spec(f):
+    """The block as arguments for the helper, which validates them again."""
+    if f["kind"] == "local_port":
+        return ["local_port", f["proto"], str(f["port"])]
+    if f["kind"] == "remote_host":
+        return ["remote_host", f["addr"]]
+    return ["remote_host_port", f["proto"], f["addr"], str(f["port"])]
 
 
-def _run(cmd):
-    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+def _run(cmd, stdin=subprocess.DEVNULL):
+    r = subprocess.run(cmd, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if r.returncode != 0:
-        raise PfError(f"{' '.join(cmd)}: {r.stderr.strip()[-400:]}")
-    return r.stdout + r.stderr
+        raise PfError(r.stderr.strip()[-400:] or f"{cmd[0]} failed (exit {r.returncode})")
+    return r.stdout
 
 
-def check(rules):
-    with tempfile.NamedTemporaryFile("w", suffix=".pf") as t:
-        t.write(rules)
-        t.flush()
-        _run([PFCTL, "-n", "-f", t.name])
+def installed():
+    """no | outdated | yes"""
+    if not HELPER.exists():
+        return "no"
+    return "yes" if HELPER.read_bytes() == HELPER_SOURCE.read_bytes() else "outdated"
 
 
-def apply(filters):
-    """Replace the anchor's rules with exactly these filters. Prompts for sudo."""
-    filters = list(filters)
-    rules = render(filters)
-    check(rules)
-    with tempfile.NamedTemporaryFile("w", suffix=".pf") as t:
-        t.write(rules)
-        t.flush()
-        _run(["/usr/bin/sudo", PFCTL, "-a", ANCHOR, "-f", t.name])
-    if filters:
-        if "Status: Enabled" not in _run(["/usr/bin/sudo", PFCTL, "-s", "info"]):
-            _run(["/usr/bin/sudo", PFCTL, "-E"])
-        for addr in {f["addr"] for f in filters if f["addr"]}:
-            # Drop state for connections that are already open to a blocked address.
-            everything = "::/0" if ":" in addr else "0.0.0.0/0"
-            _run(["/usr/bin/sudo", PFCTL, "-k", everything, "-k", addr])
+def _need_helper():
+    if not HELPER.exists():
+        raise PfError("blocking is not set up yet. Run: smartfw enable-blocking")
+
+
+def add(f):
+    """Block now and after every restart. Needs no password, so the agent can do it."""
+    _need_helper()
+    _run([SUDO, "-n", str(HELPER), "add", *spec(f)])
+
+
+def remove(f):
+    """Asks for the password on the terminal."""
+    _need_helper()
+    _run([SUDO, str(HELPER), "remove", *spec(f)], stdin=None)
+
+
+def clear():
+    _need_helper()
+    _run([SUDO, str(HELPER), "clear"], stdin=None)
 
 
 def live_rules():
-    return _run(["/usr/bin/sudo", PFCTL, "-a", ANCHOR, "-s", "rules"])
+    _need_helper()
+    return _run([SUDO, "-n", str(HELPER), "list"])
+
+
+def saved_blocks():
+    try:
+        return set(BLOCKS.read_text().splitlines())
+    except OSError:
+        return set()
+
+
+def enable(user):
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", user):
+        raise PfError(f"unsupported user name {user!r}")
+    sudoers = (f"# Installed by smartfw. Lets its agent add firewall blocks, but not remove them.\n"
+               f"{user} ALL=(root) NOPASSWD: {HELPER} add *, {HELPER} list\n")
+    daemon = plistlib.dumps({
+        # Repeats, because other software can reload pf and drop the rules.
+        "Label": DAEMON_LABEL, "ProgramArguments": [str(HELPER), "restore"],
+        "RunAtLoad": True, "StartInterval": 120})
+    with tempfile.TemporaryDirectory() as d:
+        (Path(d) / "sudoers").write_text(sudoers)
+        (Path(d) / "daemon").write_bytes(daemon)
+        _run(["/usr/sbin/visudo", "-c", "-f", f"{d}/sudoers"])
+        own = [SUDO, "/usr/bin/install", "-o", "root", "-g", "wheel", "-m"]
+        _run([*own, "755", str(HELPER_SOURCE), str(HELPER)], stdin=None)
+        _run([*own, "440", f"{d}/sudoers", str(SUDOERS)], stdin=None)
+        _run([*own, "644", f"{d}/daemon", str(DAEMON)], stdin=None)
+    subprocess.run([SUDO, "/bin/launchctl", "bootout", f"system/{DAEMON_LABEL}"], capture_output=True)
+    for attempt in range(10):       # bootout finishes asynchronously
+        try:
+            _run([SUDO, "/bin/launchctl", "bootstrap", "system", str(DAEMON)])
+            return
+        except PfError:
+            if attempt == 9:
+                raise
+            time.sleep(0.5)
+
+
+def disable():
+    clear()
+    subprocess.run([SUDO, "/bin/launchctl", "bootout", f"system/{DAEMON_LABEL}"], capture_output=True)
+    _run([SUDO, "/bin/rm", "-f", str(DAEMON), str(SUDOERS), str(HELPER)], stdin=None)
+
+
+def _reachable(addr, port):
+    try:
+        socket.create_connection((addr, port), timeout=4).close()
+        return True
+    except OSError:
+        return False
+
+
+def prove():
+    """Really block a public example site for a few seconds, and check that it takes effect."""
+    try:
+        addr = socket.getaddrinfo("example.com", 80, socket.AF_INET)[0][4][0]
+    except OSError as e:
+        raise PfError("cannot check blocking without an internet connection") from e
+    f = {"kind": "remote_host_port", "proto": "tcp", "addr": addr, "port": 80}
+    if " ".join(spec(f)) in saved_blocks():
+        raise PfError("example.com is already blocked, so it cannot be used for the check")
+    if not _reachable(addr, 80):
+        raise PfError("example.com cannot be reached, so blocking cannot be checked")
+    try:
+        add(f)
+        blocked = not _reachable(addr, 80)
+    finally:
+        remove(f)
+    if not blocked:
+        raise PfError("the block was loaded but traffic still got through (a VPN or proxy, or a "
+                      "changed /etc/pf.conf, can cause this)")
+    if not _reachable(addr, 80):
+        raise PfError("example.com is still unreachable after the block was removed")

@@ -1,0 +1,112 @@
+#!/bin/sh
+# smartfw's only privileged part. Installed root-owned by "smartfw enable-blocking".
+#
+# The background agent may run "add" and "list" without a password (see the sudoers rule that
+# is installed with it), so every argument is untrusted: this accepts plain addresses and port
+# numbers and writes the pf rules itself. "remove" and "clear" need the user's password.
+set -eu
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+umask 022
+
+PFCTL=/sbin/pfctl
+DIR="/Library/Application Support/smartfw"
+ANCHOR=com.apple/smartfw    # the stock /etc/pf.conf already evaluates com.apple/*
+MAX_BLOCKS=500
+
+die() { echo "smartfw-pf: $*" >&2; exit 1; }
+
+check_port() {
+    case "$1" in ''|*[!0-9]*|0*|??????*) die "bad port" ;; esac
+    [ "$1" -le 65535 ] || die "bad port"
+}
+
+check_proto() { case "$1" in tcp|udp) ;; *) die "bad protocol" ;; esac; }
+
+check_addr() {
+    case "$1" in
+        *[!0-9a-f:.]*|'') die "bad address" ;;
+        *:*) case "$1" in *.*|::|::1|fe80:*) die "address not allowed" ;; esac ;;
+        *[!0-9.]*|*.*.*.*.*|.*|*.|*..*) die "bad address" ;;
+        0.*|127.*) die "address not allowed" ;;
+        *.*.*.*) ;;
+        *) die "bad address" ;;
+    esac
+}
+
+# Sets SPEC to the canonical form of a block, or exits.
+parse_spec() {
+    case "${1:-} $#" in
+        "remote_host 2") check_addr "$2" ;;
+        "remote_host_port 4") check_proto "$2"; check_addr "$3"; check_port "$4" ;;
+        "local_port 3") check_proto "$2"; check_port "$3" ;;
+        *) die "bad block" ;;
+    esac
+    SPEC="$*"
+}
+
+render() {
+    while read -r kind a b c; do
+        case "$kind" in
+            remote_host)
+                echo "block drop quick from any to $a"
+                echo "block drop quick from $a to any" ;;
+            remote_host_port) echo "block drop out quick proto $a from any to $b port $c" ;;
+            local_port) echo "block drop in quick proto $a from any to any port $b" ;;
+        esac
+    done
+}
+
+# Load the blocks listed in file $1; keep that file as the new state only if pf accepts them.
+load() {
+    render < "$1" > "$DIR/rules.new"
+    out=$("$PFCTL" -n -f "$DIR/rules.new" 2>&1) || die "pf rejected the rules: $out"
+    out=$("$PFCTL" -a "$ANCHOR" -f "$DIR/rules.new" 2>&1) || die "pf did not load the rules: $out"
+    if [ -s "$1" ]; then
+        case "$("$PFCTL" -s info 2>/dev/null)" in
+            *"Status: Enabled"*) ;;
+            *) out=$("$PFCTL" -E 2>&1) || die "pf could not be enabled: $out" ;;
+        esac
+    fi
+    [ "$1" = "$DIR/blocks" ] || mv -f "$1" "$DIR/blocks"
+}
+
+cmd=${1:-}
+case "$cmd" in
+    list) exec "$PFCTL" -a "$ANCHOR" -s rules 2>/dev/null ;;
+    add|remove|clear|restore) shift ;;
+    *) die "usage: smartfw-pf add|remove <block> | clear | restore | list" ;;
+esac
+
+SPEC=
+case "$cmd" in add|remove) parse_spec "$@" ;; esac
+
+mkdir -p "$DIR"
+exec 9> "$DIR/lock"
+lockf -s -t 20 9 || die "busy"
+[ -e "$DIR/blocks" ] || : > "$DIR/blocks"
+
+case "$cmd" in
+    add)
+        cp "$DIR/blocks" "$DIR/blocks.new"
+        if ! grep -qxF -- "$SPEC" "$DIR/blocks"; then
+            [ "$(wc -l < "$DIR/blocks")" -lt "$MAX_BLOCKS" ] || die "limit of $MAX_BLOCKS blocks reached"
+            echo "$SPEC" >> "$DIR/blocks.new"
+        fi
+        load "$DIR/blocks.new"
+        # Drop state for connections that are already open to the address.
+        addr=
+        case "$1" in remote_host) addr=$2 ;; remote_host_port) addr=$3 ;; esac
+        case "$addr" in
+            '') ;;
+            *:*) "$PFCTL" -k ::/0 -k "$addr" >/dev/null 2>&1 || : ;;
+            *) "$PFCTL" -k 0.0.0.0/0 -k "$addr" >/dev/null 2>&1 || : ;;
+        esac ;;
+    remove)
+        grep -vxF -- "$SPEC" "$DIR/blocks" > "$DIR/blocks.new" || :
+        load "$DIR/blocks.new" ;;
+    clear)
+        : > "$DIR/blocks.new"
+        load "$DIR/blocks.new" ;;
+    restore) load "$DIR/blocks" ;;
+esac

@@ -55,8 +55,14 @@ def alert(title, summary, items):
             f"`{_escape(event['program'])}` · signature: {_escape(event['signature'])}"))
         blocks.append(_plain(reason))
         for f in filters:
+            if f["state"] in ("blocked", "active"):
+                word = "Blocked automatically" if f["state"] == "blocked" else "Already blocked"
+                blocks.append(_mrkdwn(f"🛡 *{word}:* {_escape(describe(f))}\n"
+                                      f"Undo: `{command('unblock %d' % f['id'])}`"))
+                continue
+            failed = f"⚠️ Automatic block failed: {_escape(f['error'])}\n" if f.get("error") else ""
             blocks.append(_mrkdwn(
-                f"*Block {_escape(describe(f))}?*\n"
+                f"{failed}*Block {_escape(describe(f))}?*\n"
                 f"Approve: `{command('approve %d' % f['id'])}`\n"
                 f"Reject: `{command('reject %d' % f['id'])}`"))
     if len(items) > 12:

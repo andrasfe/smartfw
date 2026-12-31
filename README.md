@@ -1,9 +1,9 @@
 # smartfw
 
 A network watcher for macOS. It spots unusual connections, has a local model in
-[LM Studio](https://lmstudio.ai) judge them, alerts you in Slack, and blocks what you approve.
+[LM Studio](https://lmstudio.ai) judge them, alerts you in Slack, and blocks the malicious ones.
 
-    nettop (every 2s) -> scoring rules -> batches -> LM Studio -> Slack alert -> you approve -> pf block
+    nettop (every 2s) -> scoring rules -> batches -> LM Studio -> pf block -> Slack alert
 
 Needs macOS and Python 3.11+. No packages to install.
 
@@ -16,9 +16,20 @@ Needs macOS and Python 3.11+. No packages to install.
        ./bin/smartfw slack      # paste the webhook; it is stored in your Keychain
        ./bin/smartfw test       # made-up reverse shell -> AI -> Slack
        ./bin/smartfw install    # run in the background, now and at login
+       ./bin/smartfw enable-blocking   # optional; without it, smartfw only alerts
 
 For the first hour it learns which programs, ports and listeners are normal. Clearly risky
 activity is still reported during that time. Anything already on the Mac then counts as normal.
+
+## Automatic blocking
+
+After `enable-blocking`, an address or port is blocked without asking only when the AI calls the
+event malicious with high confidence **and** the scoring rules rate it urgent. Slack tells you,
+with the command to undo it. Everything else the AI flags waits for your `approve` or `reject`.
+At most 10 automatic blocks are made per hour. Blocks come back after a restart.
+
+`auto_block` in the settings can be `"malicious"` (default), `"suspicious"` (block everything the
+AI flags; expect it to break things now and then) or `"off"`.
 
 ## Daily use
 
@@ -27,10 +38,11 @@ activity is still reported during that time. Anything already on the Mac then co
 | `smartfw status` | Is everything working? |
 | `smartfw events` | Recent events with the AI's verdicts |
 | `smartfw filters` | Proposed and active blocks |
-| `smartfw approve 7` | Apply block 7 (asks for sudo) |
+| `smartfw approve 7` | Apply block 7 |
 | `smartfw reject 7` | Decline it, and stop reporting that program and destination |
-| `smartfw unblock 7` / `smartfw off` | Remove one block / all blocks |
-| `smartfw apply` | Reload blocks after a restart |
+| `smartfw unblock 7` / `smartfw off` | Remove one block / all blocks (asks for your password) |
+| `smartfw check-blocking` | Prove that blocking works, using example.com |
+| `smartfw disable-blocking` | Remove all blocks and the helper; alerts only |
 | `smartfw mute 12` | Ignore the program behind event 12 |
 | `smartfw uninstall` | Stop running in the background |
 
@@ -42,16 +54,19 @@ connections from the internet, network sweeps, port scans, and large uploads.
 
 ## Limits
 
-- **It alerts; it does not block by itself.** Nothing is blocked until you run `approve`.
+- **Blocking follows detection.** Expect 10 to 60 seconds between a connection and its block.
+- **A block does not stop or remove the program.** Malware can switch to another address.
 - **Blocks are by address and port, for the whole Mac.** pf cannot block a single program.
 - **It takes a snapshot every 2 seconds**, so shorter connections can be missed.
 - **It sees who talks to whom, not content.** Malware using HTTPS from a trusted, signed program
   will look normal.
-- **Blocks are lost at restart.** Slack reminds you to run `smartfw apply`.
 
 ## Safety and privacy
 
-- The agent runs without root. Only commands that change blocks use sudo.
+- The agent runs without root. Blocking goes through a small root-owned helper
+  (`libexec/smartfw-pf`) that accepts only plain addresses and ports. A sudoers rule lets your
+  account *add* blocks without a password; removing them needs it. So other software running as
+  you could add unwanted blocks, but not lift any.
 - The AI can only name an observed event and a scope. It never supplies an address, and your
   gateway, DNS servers and own addresses cannot be proposed.
 - Activity goes only to LM Studio on this Mac; a non-local `llm_url` is refused unless you allow it.

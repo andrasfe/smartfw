@@ -39,6 +39,10 @@ class Config:
     llm_timeout: float = 300.0
     llm_max_tokens: int = 8000
     allow_remote_llm: bool = False
+    # Blocking without asking: "malicious" (the AI is highly confident and the event is urgent),
+    # "suspicious" (everything the AI flags; expect wrong blocks) or "off"
+    auto_block: str = "malicious"
+    auto_block_max_hour: int = 10
     # Never offered as block targets, in addition to your gateway and DNS servers
     never_block: list = field(default_factory=list)
 
@@ -63,6 +67,8 @@ def load(path=CONFIG_PATH):
             isinstance(value, type(default))
         if not ok:
             raise ConfigError(f"{path}: bad value for {name}: {value!r}")
+    if cfg.auto_block not in ("off", "malicious", "suspicious"):
+        raise ConfigError(f"{path}: auto_block must be off, malicious or suspicious")
     try:
         for net in cfg.never_block:
             ipaddress.ip_network(net, strict=False)

@@ -1,4 +1,6 @@
 import json
+import sqlite3
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -141,43 +143,116 @@ class PfTests(Base):
         self.assertIsNone(pf.make_filter({**e, "remote_addr": "127.0.0.1"}, "remote_host"))
         self.assertEqual(pf.make_filter({**e, "kind": "inbound"}, "remote_host_port")["kind"], "remote_host")
 
-    def test_rendered_rules_pass_real_pfctl(self):
-        rules = pf.render([
-            {"kind": "remote_host", "proto": "", "addr": PUBLIC, "port": 0},
-            {"kind": "remote_host_port", "proto": "udp", "addr": "2001:db8::1", "port": 53},
-            {"kind": "local_port", "proto": "tcp", "addr": "", "port": 8000}])
-        self.assertEqual(rules.count("\n"), 4)
-        pf.check(rules)
-        with self.assertRaises(pf.PfError):
-            pf.check("block nonsense\n")
-
-    def test_injection_refused(self):
-        with self.assertRaises(ValueError):
-            pf.render([{"kind": "remote_host", "proto": "", "addr": "any\npass all", "port": 0}])
-
     def test_protected_includes_own_addresses(self):
         self.assertIn("127.0.0.1", pf.protected_addresses())
 
     def test_failed_approval_changes_nothing(self):
         self.store.run("INSERT INTO filters(kind,proto,addr,port) VALUES('remote_host','',?,0)", PUBLIC)
         args = mock.Mock(id=[1])
-        with mock.patch.object(cli, "Store", return_value=self.store), \
-                mock.patch.object(pf, "apply", side_effect=pf.PfError("no")), self.assertRaises(pf.PfError):
-            cli.cmd_approve(args, self.cfg)
-        self.assertEqual(self.store.one("SELECT status FROM filters")["status"], "proposed")
-        with mock.patch.object(cli, "Store", return_value=self.store), mock.patch.object(pf, "apply") as ap:
-            cli.cmd_approve(args, self.cfg)
-        self.assertEqual(len(ap.call_args[0][0]), 1)
+        with mock.patch.object(cli, "Store", return_value=self.store), mock.patch("builtins.print"):
+            with mock.patch.object(pf, "add", side_effect=pf.PfError("no")), self.assertRaises(pf.PfError):
+                cli.cmd_approve(args, self.cfg)
+            self.assertEqual(self.store.one("SELECT status FROM filters")["status"], "proposed")
+            with mock.patch.object(pf, "add") as add:
+                cli.cmd_approve(args, self.cfg)
+        self.assertEqual(add.call_count, 1)
         self.assertEqual(self.store.one("SELECT status FROM filters")["status"], "active")
+
+    def test_unblock_mutes_so_it_is_not_blocked_again(self):
+        self.store.add_event(1, "d", "/tmp/x", 9, self.event())
+        self.store.run("INSERT INTO filters(event_id,kind,proto,addr,port,status) "
+                       "VALUES(1,'remote_host','',?,0,'active')", PUBLIC)
+        with mock.patch.object(cli, "Store", return_value=self.store), mock.patch.object(pf, "remove"), \
+                mock.patch("builtins.print"):
+            cli.cmd_unblock(mock.Mock(id=[1]), self.cfg)
+        self.assertTrue(self.store.is_muted("/tmp/x", PUBLIC, 4444))
+
+
+class HelperTests(unittest.TestCase):
+    """The privileged helper, unprivileged: a stand-in pfctl that still checks syntax for real."""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.dir = Path(d.name)
+        fake = self.dir / "pfctl"
+        fake.write_text(f"""#!/bin/sh
+echo "$*" >> {self.dir}/calls
+case "$1" in
+  -n) exec /sbin/pfctl "$@" ;;
+  -a) [ ! -e {self.dir}/fail ] && cp "$4" {self.dir}/live ;;
+esac
+""")
+        fake.chmod(0o755)
+        text = pf.HELPER_SOURCE.read_text()
+        for old, new in (("PFCTL=/sbin/pfctl", f"PFCTL={fake}"),
+                         ('DIR="/Library/Application Support/smartfw"', f'DIR="{self.dir}/state dir"'),
+                         ("MAX_BLOCKS=500", "MAX_BLOCKS=4")):
+            self.assertEqual(text.count(old), 1)
+            text = text.replace(old, new)
+        self.helper = self.dir / "helper"
+        self.helper.write_text(text)
+        self.helper.chmod(0o755)
+
+    def call(self, *args):
+        return subprocess.run([self.helper, *args], capture_output=True, text=True)
+
+    def live(self):
+        return (self.dir / "live").read_text()
+
+    def saved(self):
+        return (self.dir / "state dir" / "blocks").read_text().splitlines()
+
+    def test_add_remove_restore_clear(self):
+        specs = [pf.spec(f) for f in (
+            {"kind": "remote_host", "proto": "", "addr": PUBLIC, "port": 0},
+            {"kind": "remote_host_port", "proto": "udp", "addr": "2001:db8::1", "port": 53},
+            {"kind": "local_port", "proto": "tcp", "addr": "", "port": 8000})]
+        for s in [*specs, specs[0]]:
+            r = self.call("add", *s)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.saved(), [" ".join(s) for s in specs])
+        self.assertEqual(self.live().count("\n"), 4)
+        self.assertIn("-E", (self.dir / "calls").read_text().split("\n"))
+        self.assertEqual(self.call("remove", *specs[0]).returncode, 0)
+        self.assertNotIn(PUBLIC, self.live())
+        (self.dir / "live").unlink()
+        self.assertEqual(self.call("restore").returncode, 0)
+        self.assertEqual(self.live().count("\n"), 2)
+        self.assertEqual(self.call("clear").returncode, 0)
+        self.assertEqual((self.live(), self.saved()), ("", []))
+
+    def test_hostile_arguments_refused(self):
+        for bad in (["remote_host"], ["remote_host", "any"], ["remote_host", "1.2.3.4\npass all"],
+                    ["remote_host", "1.2.3.4 port 1"], ["remote_host", "1.2.3"], ["remote_host", "1.2.3.4.5"],
+                    ["remote_host", "0.0.0.0"], ["remote_host", "0.0.0.0/0"], ["remote_host", "127.0.0.1"],
+                    ["remote_host", "::"], ["remote_host", "::1"], ["remote_host", "$(id)"], ["remote_host", "-F"],
+                    ["remote_host", "999.1.1.1"], ["remote_host", "abcd"], ["remote_host", PUBLIC, "x"],
+                    ["remote_host_port", "tcp\n", PUBLIC, "80"], ["remote_host_port", "all", PUBLIC, "80"],
+                    ["remote_host_port", "tcp", PUBLIC, "0"], ["remote_host_port", "tcp", PUBLIC, "65536"],
+                    ["remote_host_port", "tcp", PUBLIC, "80\n81"], ["local_port", "tcp", "1:65535"], []):
+            with self.subTest(bad):
+                self.assertNotEqual(self.call("add", *bad).returncode, 0)
+        self.assertFalse((self.dir / "live").exists())
+
+    def test_failure_keeps_saved_blocks_and_limit(self):
+        self.call("add", "remote_host", PUBLIC)
+        (self.dir / "fail").touch()
+        self.assertNotEqual(self.call("add", "remote_host", "93.184.215.15").returncode, 0)
+        self.assertEqual(self.saved(), [f"remote_host {PUBLIC}"])
+        (self.dir / "fail").unlink()
+        codes = [self.call("add", "local_port", "tcp", str(p)).returncode for p in range(1, 6)]
+        self.assertEqual([c == 0 for c in codes], [True, True, True, False, False])
 
 
 class AnalystTests(Base):
-    def analyst(self, reply):
+    def analyst(self, reply, blocking="no", block=None):
         def analyse(cfg, events):
             if isinstance(reply, Exception):
                 raise reply
             return llm.parse(json.dumps(reply), {e["event_id"] for e in events})
-        return agent.Analyst(self.cfg, self.store, analyse, protected=set, resolve=lambda a: {})
+        return agent.Analyst(self.cfg, self.store, analyse, protected=set, resolve=lambda a: {},
+                             block=block or mock.Mock(), blocking=lambda: blocking)
 
     def add(self, score=9, **kw):
         return self.store.add_event(1, "d", "/tmp/x", score, self.event(**kw))
@@ -194,6 +269,43 @@ class AnalystTests(Base):
         self.analyst(self.reply("malicious", filters=[(1, "remote_host_port"), (99, "remote_host")])).run_batch()
         self.assertEqual([r["addr"] for r in self.store.rows("SELECT addr FROM filters")], [PUBLIC])
         self.assertIn("approve 1", json.dumps(self.alerts()[0]))
+
+    def auto(self, verdict="malicious", confidence="high", score=9, blocking="yes", block=None):
+        """Run one flagged event; return (was blocked, alert text)."""
+        self.store.run("DELETE FROM filters"), self.store.run("DELETE FROM outbox")
+        eid = self.add(score=score)
+        reply = self.reply(verdict, eid, [(eid, "remote_host_port")])
+        reply["assessments"][0]["confidence"] = confidence
+        self.analyst(reply, blocking, block).run_batch()
+        row = self.store.one("SELECT status, auto FROM filters")
+        return (row["status"], row["auto"]) == ("active", 1), json.dumps(self.alerts()[0])
+
+    def test_auto_block_needs_ai_and_rules_to_agree(self):
+        blocked, alert = self.auto()
+        self.assertTrue(blocked)
+        self.assertIn("Blocked automatically", alert)
+        self.assertIn("unblock", alert)
+        for kw in ({"verdict": "suspicious"}, {"confidence": "medium"}, {"score": 4}, {"blocking": "no"}):
+            with self.subTest(kw):
+                blocked, alert = self.auto(**kw)
+                self.assertFalse(blocked)
+                self.assertIn("approve", alert)
+        self.cfg.auto_block = "off"
+        self.assertFalse(self.auto()[0])
+        self.cfg.auto_block = "suspicious"
+        self.assertTrue(self.auto(verdict="suspicious", confidence="low", score=3)[0])
+
+    def test_auto_block_failure_is_reported_and_rate_is_limited(self):
+        blocked, alert = self.auto(block=mock.Mock(side_effect=pf.PfError("pf broke")))
+        self.assertFalse(blocked)
+        self.assertIn("pf broke", alert)
+        self.cfg.auto_block_max_hour = 1
+        self.store.run("DELETE FROM filters")
+        for addr in (PUBLIC, "93.184.215.15"):
+            eid = self.add(remote_addr=addr)
+            self.analyst(self.reply("malicious", eid, [(eid, "remote_host")]), "yes").run_batch()
+        self.assertEqual([r["status"] for r in self.store.rows("SELECT status FROM filters ORDER BY id")],
+                         ["active", "proposed"])
 
     def test_benign_is_silent_even_with_filter(self):
         self.add()
@@ -244,6 +356,19 @@ class ModelTests(unittest.TestCase):
                 self.pick(**kw)
 
 
+class StoreTests(unittest.TestCase):
+    def test_database_from_first_version_is_upgraded(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = sqlite3.connect(Path(d) / "t.db")
+            db.execute("CREATE TABLE filters(id INTEGER PRIMARY KEY, ts REAL, event_id INTEGER, kind TEXT, "
+                       "proto TEXT, addr TEXT, port INTEGER, reason TEXT, status TEXT)")
+            db.close()
+            for _ in range(2):
+                s = Store(Path(d) / "t.db")
+                self.assertEqual(s.rows("SELECT auto FROM filters"), [])
+                s.db.close()
+
+
 class NotifyTests(Base):
     def test_delivery_retry_and_escaping(self):
         got, status = [], [500]
@@ -284,7 +409,7 @@ class ConfigTests(unittest.TestCase):
     def test_config(self):
         self.assertEqual(self.load("poll_seconds = 5").poll_seconds, 5)
         self.assertEqual(self.load("learning_minutes = 0").learning_minutes, 0)
-        for bad in ("nope = 1", "poll_seconds = 'x'", "poll_seconds = 0", "x =", "never_block = ['zz']",
+        for bad in ("nope = 1", "poll_seconds = 'x'", "poll_seconds = 0", "x =", "auto_block = 'yes'", "never_block = ['zz']",
                     "llm_url = 'http://example.com'"):
             with self.assertRaises(config.ConfigError):
                 self.load(bad)
