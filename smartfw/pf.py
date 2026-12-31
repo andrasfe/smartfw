@@ -8,6 +8,7 @@ import plistlib
 import re
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -101,15 +102,26 @@ def add(f):
     _run([SUDO, "-n", str(HELPER), "add", *spec(f)])
 
 
-def remove(f):
-    """Asks for the password on the terminal."""
+def _with_password(*args):
+    """Runs without a password if the user allowed that, otherwise asks on the terminal."""
     _need_helper()
-    _run([SUDO, str(HELPER), "remove", *spec(f)], stdin=None)
+    try:
+        _run([SUDO, "-n", str(HELPER), *args])
+    except PfError as e:
+        if "password is required" not in str(e):
+            raise
+        if not sys.stdin.isatty():
+            raise PfError("removing blocks needs your password, so run this in Terminal on your Mac. "
+                          "To allow it from Slack: smartfw enable-blocking --allow-slack-unblock") from e
+        _run([SUDO, str(HELPER), *args], stdin=None)
+
+
+def remove(f):
+    _with_password("remove", *spec(f))
 
 
 def clear():
-    _need_helper()
-    _run([SUDO, str(HELPER), "clear"], stdin=None)
+    _with_password("clear")
 
 
 def live_rules():
@@ -124,11 +136,12 @@ def saved_blocks():
         return set()
 
 
-def enable(user):
+def enable(user, allow_remove=False):
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", user):
         raise PfError(f"unsupported user name {user!r}")
-    sudoers = (f"# Installed by smartfw. Lets its agent add firewall blocks, but not remove them.\n"
-               f"{user} ALL=(root) NOPASSWD: {HELPER} add *, {HELPER} list\n")
+    allowed = ["add *", "list"] + (["remove *", "clear"] if allow_remove else [])
+    sudoers = ("# Installed by smartfw. What its agent may do to its own firewall blocks.\n"
+               f"{user} ALL=(root) NOPASSWD: {', '.join(f'{HELPER} {a}' for a in allowed)}\n")
     daemon = plistlib.dumps({
         # Repeats, because other software can reload pf and drop the rules.
         "Label": DAEMON_LABEL, "ProgramArguments": [str(HELPER), "restore"],

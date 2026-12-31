@@ -1,4 +1,7 @@
+import base64
+import hashlib
 import json
+import socket
 import sqlite3
 import subprocess
 import tempfile
@@ -8,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
-from smartfw import agent, cli, config, investigate, llm, notify, pf
+from smartfw import agent, cli, config, investigate, llm, notify, pf, slackbot
 from smartfw.collect import Flow, Process, parse_codesign, parse_nettop
 from smartfw.detect import Detector, app_key, scope
 from smartfw.store import Store
@@ -374,7 +377,141 @@ class InvestigateTests(Base):
         items = [({**self.event(), "event_id": n}, "suspicious", "low", "r", [f]) for n in range(20)]
         blocks = notify.alert("T", "s", items)["blocks"]
         self.assertLessEqual(len(blocks), 49)
-        self.assertIn("12 more", blocks[-1]["text"]["text"])
+        self.assertIn("13 more", blocks[-1]["text"]["text"])
+
+
+class FakeSlack:
+    """A real WebSocket server on loopback that plays a list of frames, then records replies."""
+
+    def __init__(self, frames):
+        self.frames, self.received = frames, []
+        self.server = socket.create_server(("127.0.0.1", 0))
+        self.url = f"ws://127.0.0.1:{self.server.getsockname()[1]}/link?ticket=1"
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    @staticmethod
+    def frame(text, opcode=1, final=True):
+        data = text.encode()
+        size = bytes([len(data)]) if len(data) < 126 else b"\x7e" + len(data).to_bytes(2, "big")
+        return bytes([(0x80 if final else 0) | opcode]) + size + data
+
+    def serve(self):
+        c, _ = self.server.accept()
+        f = c.makefile("rb")
+        headers = list(iter(f.readline, b"\r\n"))
+        key = next(h.split(b": ")[1].strip() for h in headers if b"-Key" in h)
+        accept = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+        c.sendall(b"HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+        for part in self.frames:
+            c.sendall(part)
+        while head := f.read(2):
+            mask = f.read(4)
+            self.received.append((head[0] & 15, bytes(
+                b ^ mask[i % 4] for i, b in enumerate(f.read(head[1] & 0x7F))).decode()))
+        c.close()
+        self.server.close()
+
+
+class SlackControlTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.calls, self.ran = [], []
+        self.store.set("slack_control", json.dumps({"user": "U1", "channel": "C1"}))
+
+    def listener(self, worked=True, **kw):
+        def call(method, token, **body):
+            self.calls.append((method, body))
+            return {"ok": True, "url": kw.get("url")}
+
+        def run(command):
+            self.ran.append(command)
+            return worked, "output <!here>"
+        return slackbot.Listener(self.store, "b", "a", call=call, run=run)
+
+    def say(self, text, user="U1", channel="C1", **kw):
+        self.listener().handle("events_api", {"event": {
+            "type": "message", "user": user, "channel": channel, "text": text, **kw}})
+
+    def test_socket_session(self):
+        F = FakeSlack.frame
+        event = json.dumps({"type": "events_api", "envelope_id": "e1", "payload": {
+            "event_id": "x", "event": {"type": "message", "user": "U1", "channel": "C1", "text": "status"}}})
+        srv = FakeSlack([F(json.dumps({"type": "hello"})), F("hi", 9), F(event[:40], 1, False),
+                         F(event[40:], 0), F(event), F(json.dumps({"type": "disconnect"}))])
+        self.listener(url=srv.url).session(lambda: False)
+        for _ in range(100):
+            if len(srv.received) == 3:
+                break
+            threading.Event().wait(0.01)
+        self.assertEqual(srv.received, [(10, "hi")] + [(1, '{"envelope_id": "e1"}')] * 2)
+        self.assertEqual(self.store.get("slack_connected"), "0")
+        self.assertEqual(self.ran, [["status"]])        # the resent copy is not run again
+        self.assertNotIn("<!here>", json.dumps(self.calls))
+
+    def test_unencrypted_remote_refused(self):
+        with self.assertRaises(slackbot.SlackError):
+            slackbot.WebSocket("ws://example.com/")
+
+    def test_only_paired_user_and_channel(self):
+        self.say("approve 1", user="U2"), self.say("approve 1", channel="C2")
+        self.say("approve 1", bot_id="B1"), self.say("approve 1", subtype="message_changed")
+        self.assertEqual((self.ran, self.calls), ([], []))
+        self.say("approve 1")
+        self.assertEqual(self.ran, [["approve", "1"]])
+        self.store.set("slack_control", "null")
+        self.say("approve 1")
+        self.assertEqual(len(self.ran), 1)
+
+    def test_command_parsing(self):
+        good = {"Status": ["status"], "`~/smartfw/bin/smartfw approve 7`": ["approve", "7"],
+                "reject #7 8": ["reject", "7", "8"], "events": ["events"], "off": ["off"]}
+        for text, want in good.items():
+            self.assertEqual(slackbot.parse_command(text), want)
+        for text in ("", "approve", "approve x", "approve 1; rm", "approve --help", "mute 1 2", "run",
+                     "enable-blocking", "uninstall", "slack-control", "investigate 1", "off now", "approve ٣"):
+            self.assertIsNone(slackbot.parse_command(text), text)
+
+    def test_pairing(self):
+        self.store.set("slack_control", "null")
+        code = slackbot.start_pairing(self.store)
+        wrong = f"{(int(code) + 1) % 10**6:06d}"
+        self.say(f"pair {wrong}")
+        self.assertIsNone(slackbot.paired(self.store))
+        self.say(f"pair {code}", user="U9", channel="C9")
+        self.assertEqual(slackbot.paired(self.store), {"user": "U9", "channel": "C9"})
+        self.say(f"pair {code}", user="U2")             # a code works once
+        self.assertEqual(slackbot.paired(self.store)["user"], "U9")
+        code = slackbot.start_pairing(self.store)
+        for _ in range(5):
+            self.say("pair " + f"{(int(code) + 1) % 10**6:06d}")
+        self.say(f"pair {code}", user="U2")             # too many wrong guesses
+        self.assertEqual(slackbot.paired(self.store)["user"], "U9")
+
+    def test_buttons(self):
+        f = {"id": 7, "kind": "remote_host", "proto": "", "addr": PUBLIC, "port": 0, "state": "proposed"}
+        full = notify.alert("T", "s", [({**self.event(), "event_id": 3}, "suspicious", "low", "r", [f])])
+        message = {"ts": "1.2", "text": "t", **notify.route(full, True)}
+        self.assertNotIn("bin/smartfw", json.dumps(message))
+        self.assertNotIn("actions", json.dumps(notify.route(full, False)))
+        actions = message["blocks"][-1]
+        click = {"type": "block_actions", "user": {"id": "U1"}, "channel": {"id": "C1"}, "message": message,
+                 "actions": [{"block_id": actions["block_id"], "value": actions["elements"][0]["value"]}]}
+        self.listener().handle("interactive", {**click, "user": {"id": "U2"}})
+        self.assertEqual(self.ran, [])
+        self.listener().handle("interactive", click)
+        self.assertEqual(self.ran, [["approve", "7"]])
+        method, body = self.calls[-1]
+        self.assertEqual((method, body["ts"]), ("chat.update", "1.2"))
+        self.assertEqual([e["value"] for e in body["blocks"][-1]["elements"]], ["mute 3"])
+        self.listener(worked=False).handle("interactive", click)
+        self.assertEqual(self.calls[-1][0], "chat.postMessage")
+
+    def test_unblock_without_terminal_explains(self):
+        with mock.patch.object(pf, "_need_helper"), \
+                mock.patch.object(pf, "_run", side_effect=pf.PfError("sudo: a password is required")), \
+                mock.patch.object(pf.sys, "stdin", mock.Mock(isatty=lambda: False)), \
+                self.assertRaisesRegex(pf.PfError, "allow-slack-unblock"):
+            pf.clear()
 
 
 class StoreTests(unittest.TestCase):
@@ -408,16 +545,18 @@ class NotifyTests(Base):
         self.addCleanup(srv.shutdown)
         url = f"http://127.0.0.1:{srv.server_port}/"
         e = {**self.event(program="/tmp/<!channel>`x"), "event_id": 1}
-        self.store.queue_alert(notify.alert("T", "s", [(e, "malicious", "high", "r", [])]))
+        self.store.queue_alert(notify.alert("T", "<!channel>", [(e, "malicious", "high", "r", [])]))
         with mock.patch.object(notify, "desktop") as desk:
-            notify.deliver(self.store, lambda: url)
-            notify.deliver(self.store, lambda: url)
+            notify.deliver(self.store, lambda store: lambda p: notify.post_slack(url, notify.route(p, False)))
+            notify.deliver(self.store, lambda store: lambda p: notify.post_slack(url, notify.route(p, False)))
             self.assertEqual(desk.call_count, 1)
             status[0] = 200
-            notify.deliver(self.store, lambda: url)
-            notify.deliver(self.store, lambda: url)
+            notify.deliver(self.store, lambda store: lambda p: notify.post_slack(url, notify.route(p, False)))
+            notify.deliver(self.store, lambda store: lambda p: notify.post_slack(url, notify.route(p, False)))
         self.assertEqual(len(got), 3)
-        self.assertNotIn("<!channel>", json.dumps(got))
+        parsed = [m["text"] for m in got] + [b["text"]["text"] for m in got for b in m["blocks"]
+                                             if b.get("text", {}).get("type") == "mrkdwn"]
+        self.assertNotIn("<!channel>", json.dumps(parsed))     # Slack shows plain_text literally
 
 
 class ConfigTests(unittest.TestCase):

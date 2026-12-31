@@ -31,6 +31,24 @@ At most 10 automatic blocks are made per hour. Blocks come back after a restart.
 `auto_block` in the settings can be `"malicious"` (default), `"suspicious"` (block everything the
 AI flags; expect it to break things now and then) or `"off"`.
 
+## Control from Slack
+
+Adds buttons to alerts, and lets you type `status`, `events`, `filters`, `approve 7`, `reject 7`,
+`unblock 7`, `mute 12` or `off` in the channel. The channel must be private.
+
+1. At [api.slack.com/apps](https://api.slack.com/apps), open your app, then **App Manifest**.
+   Replace everything with the contents of `slack-manifest.json` and save.
+2. **Install App**: reinstall to your workspace, choosing the same channel. Copy the
+   **Bot User OAuth Token** (`xoxb-`).
+3. **Basic Information > App-Level Tokens**: generate one with the scope `connections:write`.
+   Copy it (`xapp-`).
+4. Run `./bin/smartfw slack-control`, paste both, and send the two messages it shows in Slack.
+
+Only your Slack user, in that channel, is obeyed. Removing blocks from Slack also needs
+`./bin/smartfw enable-blocking --allow-slack-unblock`, because it means blocks can be removed
+without your password, including by other software running as you. `slack-control --off` undoes
+the pairing.
+
 ## Daily use
 
 | Command | Effect |

@@ -1,6 +1,8 @@
 """Settings: defaults below, overridden by ~/.config/smartfw/config.toml."""
+import getpass
 import ipaddress
 import os
+import re
 import subprocess
 import tomllib
 from dataclasses import dataclass, field, fields
@@ -10,7 +12,10 @@ from urllib.parse import urlparse
 CONFIG_PATH = Path("~/.config/smartfw/config.toml").expanduser()
 DATA_DIR = Path("~/Library/Application Support/smartfw").expanduser()
 LAUNCHER = Path(__file__).resolve().parent.parent / "bin" / "smartfw"
-KEYCHAIN_SERVICE = "smartfw-slack-webhook"
+# Credentials live in the Keychain, not in the config file. These are their item names.
+WEBHOOK = "smartfw-slack-webhook"
+BOT_TOKEN = "smartfw-slack-bot-token"
+APP_TOKEN = "smartfw-slack-app-token"
 
 
 class ConfigError(Exception):
@@ -82,11 +87,20 @@ def load(path=CONFIG_PATH):
     return cfg
 
 
-def slack_webhook():
-    """The webhook is a credential, so it lives in the Keychain, not the config file."""
-    if url := os.environ.get("SMARTFW_SLACK_WEBHOOK"):
-        return url.strip()
-    r = subprocess.run(
-        ["/usr/bin/security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"],
-        capture_output=True, text=True)
+def secret(service):
+    if value := os.environ.get(service.upper().replace("-", "_")):
+        return value.strip()
+    r = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", service, "-w"],
+                       capture_output=True, text=True)
     return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def save_secret(service, value):
+    if not re.fullmatch(r"[A-Za-z0-9:/._-]+", value):
+        raise ConfigError("that contains characters a Slack credential never has")
+    # Fed through stdin so the secret does not appear in the process list.
+    command = f'add-generic-password -U -a "{getpass.getuser()}" -s "{service}" -w "{value}"\n'
+    r = subprocess.run(["/usr/bin/security", "-i"], input=command, capture_output=True, text=True)
+    if secret(service) != value:
+        raise ConfigError(f"could not save to the Keychain: {r.stderr.strip()}")
+

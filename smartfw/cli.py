@@ -8,10 +8,11 @@ import plistlib
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
-from . import agent, config, investigate, llm, notify, pf
+from . import agent, config, investigate, llm, notify, pf, slackbot
 from .store import Store
 
 LABEL = "local.smartfw.agent"
@@ -38,7 +39,10 @@ def cmd_status(args, cfg):
         print(f"LM Studio: ready ({model}{', loads when needed' if on_demand else ''})")
     except llm.LLMUnavailable as e:
         print(f"LM Studio: NOT available: {e}")
-    print("Slack:     " + ("set up" if config.slack_webhook() else "NOT set up (run: smartfw slack)"))
+    print("Slack:     " + ("set up" if notify.sender(s) else "NOT set up (run: smartfw slack)"))
+    if slackbot.paired(s):
+        live = age < 60 and s.get("slack_connected") == "1"
+        print("           control from Slack: " + ("connected" if live else "NOT connected (see the log)"))
     n = {r["status"]: r["n"] for r in s.rows("SELECT status, count(*) n FROM filters GROUP BY status")}
     waiting = s.one("SELECT count(*) n FROM events WHERE status='pending'")["n"]
     unsent = s.one("SELECT count(*) n FROM outbox WHERE sent=0")["n"]
@@ -61,7 +65,10 @@ def cmd_status(args, cfg):
 
 
 def cmd_events(args, cfg):
-    for r in reversed(Store().rows("SELECT * FROM events ORDER BY id DESC LIMIT ?", args.limit)):
+    rows = Store().rows("SELECT * FROM events ORDER BY id DESC LIMIT ?", args.limit)
+    if not rows:
+        print("No events yet.")
+    for r in reversed(rows):
         e = json.loads(r["data"])
         print(f"#{r['id']} {time.strftime('%m-%d %H:%M', time.localtime(r['ts']))} "
               f"score {r['score']} [{r['verdict'] or r['status']}] {e['program']} {notify.endpoint(e)}")
@@ -125,7 +132,7 @@ def cmd_off(args, cfg):
 
 def cmd_enable_blocking(args, cfg):
     print("Installing the firewall helper. macOS will ask for your password.")
-    pf.enable(getpass.getuser())
+    pf.enable(getpass.getuser(), args.allow_slack_unblock)
     print("Installed. Checking that it really blocks (example.com, for a few seconds) ...")
     pf.prove()
     print(f"Blocking works. Automatic blocking: {cfg.auto_block}")
@@ -170,13 +177,55 @@ def cmd_slack(args, cfg):
         notify.post_slack(url, notify.notice("smartfw is connected. Alerts will arrive here."))
     except OSError as e:
         raise SystemExit(f"Slack refused the message, so nothing was saved: {e}")
-    # Fed through stdin so the secret does not appear in the process list.
-    command = (f'add-generic-password -U -a "{getpass.getuser()}" '
-               f'-s "{config.KEYCHAIN_SERVICE}" -w "{url}"\n')
-    r = subprocess.run(["/usr/bin/security", "-i"], input=command, capture_output=True, text=True)
-    if config.slack_webhook() != url:
-        raise SystemExit(f"Could not save to the Keychain: {r.stderr.strip()}")
+    config.save_secret(config.WEBHOOK, url)
     print("Saved to your Keychain. A test message is in Slack.")
+
+
+def _token(prompt, prefix):
+    value = getpass.getpass(prompt).strip()
+    if not value.startswith(prefix):
+        raise SystemExit(f"That is not the right token: it should start with {prefix}")
+    return value
+
+
+def cmd_slack_control(args, cfg):
+    s = Store()
+    if args.off:
+        s.set("slack_control", "null")
+        print("Control from Slack is off. Alerts continue through the webhook.")
+        return
+    print("See 'Control from Slack' in README.md for where to find these. Input is hidden.")
+    bot = _token("Bot token (xoxb-...): ", "xoxb-")
+    slackbot.api("auth.test", bot)
+    app = _token("App-level token (xapp-...): ", "xapp-")
+    slackbot.api("apps.connections.open", app)
+    config.save_secret(config.BOT_TOKEN, bot)
+    config.save_secret(config.APP_TOKEN, app)
+    s.set("slack_control", "null")
+    code = slackbot.start_pairing(s)
+    print(f"\nTokens work. In your private smartfw channel in Slack, send these two messages:\n\n"
+          f"    /invite @smartfw\n    pair {code}\n\nWaiting (up to 10 minutes) ...", flush=True)
+
+    def serve():
+        mine = Store()
+        while not slackbot.paired(mine):
+            try:
+                slackbot.Listener(mine, bot, app).session(lambda: slackbot.paired(mine))
+            except slackbot.SlackError as e:
+                print(f"  reconnecting: {e}", flush=True)
+                time.sleep(3)
+    threading.Thread(target=serve, daemon=True).start()
+    until = time.time() + slackbot.PAIR_SECONDS
+    while time.time() < until:
+        if slackbot.paired(s):
+            time.sleep(3)       # let the confirmation reach Slack
+            if PLIST.exists():  # the agent may still be using earlier tokens
+                subprocess.run(["/bin/launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{LABEL}"],
+                               capture_output=True)
+            print("Paired. Try sending: status")
+            return
+        time.sleep(1)
+    raise SystemExit("Nobody sent the code in time. Run this again for a new one.")
 
 
 def cmd_test(args, cfg):
@@ -211,9 +260,11 @@ def cmd_test(args, cfg):
             raise SystemExit("FAILED: no alert was produced for an obvious reverse shell.")
         payload = json.loads(row["payload"])
         payload["text"] = "[TEST] " + payload["text"]
-        payload["blocks"].insert(0, notify._plain("TEST: made-up activity. The commands below will not work."))
-        if url := config.slack_webhook():
-            notify.post_slack(url, payload)
+        payload["blocks"].insert(0, notify._plain("TEST: made-up activity. Real alerts also have buttons or commands."))
+        payload = notify.route(payload, False)      # buttons would act on real blocks
+        payload["blocks"] = [b for b in payload["blocks"] if not b.get("block_id", "").startswith("typed-")]
+        if send := notify.sender(Store()):
+            send(payload)
             print("Test alert sent to Slack.")
         else:
             print("Slack is not set up, so the alert was not sent. Run: smartfw slack")
@@ -253,6 +304,8 @@ def main(argv=None):
         c.set_defaults(fn=fn)
         return c
     add("slack", cmd_slack, "connect Slack (stores the webhook in your Keychain)")
+    add("slack-control", cmd_slack_control, "control smartfw from Slack").add_argument(
+        "--off", action="store_true", help="stop accepting commands from Slack")
     add("test", cmd_test, "send made-up suspicious activity through the AI and Slack")
     add("install", cmd_install, "run in the background from now on")
     add("uninstall", cmd_uninstall, "stop running in the background")
@@ -265,7 +318,8 @@ def main(argv=None):
     add("approve", cmd_approve, "apply proposed blocks").add_argument("id", type=int, nargs="+")
     add("reject", cmd_reject, "decline proposed blocks").add_argument("id", type=int, nargs="+")
     add("unblock", cmd_unblock, "remove active blocks (asks for your password)").add_argument("id", type=int, nargs="+")
-    add("enable-blocking", cmd_enable_blocking, "allow blocking, including automatic (asks for your password)")
+    add("enable-blocking", cmd_enable_blocking, "allow blocking, including automatic (asks for your password)").add_argument(
+        "--allow-slack-unblock", action="store_true", help="also let blocks be removed without your password")
     add("check-blocking", cmd_check_blocking, "prove that blocking works, using example.com")
     add("disable-blocking", cmd_disable_blocking, "remove all blocks and go back to alerts only")
     add("off", cmd_off, "remove all blocks")
@@ -275,5 +329,5 @@ def main(argv=None):
         raise SystemExit("Run smartfw as yourself, without sudo. It asks for your password when it needs it.")
     try:
         return args.fn(args, config.load())
-    except (config.ConfigError, pf.PfError, llm.LLMUnavailable) as e:
+    except (config.ConfigError, pf.PfError, llm.LLMUnavailable, slackbot.SlackError) as e:
         raise SystemExit(f"Error: {e}")

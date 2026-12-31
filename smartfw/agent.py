@@ -6,7 +6,7 @@ import socket
 import threading
 import time
 
-from . import llm, notify, pf
+from . import llm, notify, pf, slackbot
 from .collect import ProcessTable, snapshot
 from .detect import Detector, scope
 from .store import Store
@@ -183,6 +183,7 @@ def run(cfg):
     stop = threading.Event()
     worker = threading.Thread(target=_analysis_loop, args=(cfg, stop), daemon=True)
     worker.start()
+    threading.Thread(target=slackbot.listen, args=(Store, stop), daemon=True).start()
     left = (detector.learning_until - time.time()) / 60
     log.info("watching%s", f"; learning what is normal for {left:.0f} more min" if left > 0 else "")
     errors = 0
