@@ -1,0 +1,67 @@
+"""SQLite state. Each thread or command opens its own Store."""
+import json
+import sqlite3
+import time
+
+from .config import DATA_DIR
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS seen(kind TEXT, key TEXT, ts REAL, PRIMARY KEY(kind, key));
+CREATE TABLE IF NOT EXISTS events(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, dedupe TEXT, app TEXT, score INTEGER,
+  data TEXT, status TEXT DEFAULT 'pending', attempts INTEGER DEFAULT 0,
+  verdict TEXT, confidence TEXT, reason TEXT);
+CREATE INDEX IF NOT EXISTS events_dedupe ON events(dedupe, ts);
+CREATE INDEX IF NOT EXISTS events_status ON events(status);
+CREATE TABLE IF NOT EXISTS filters(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, event_id INTEGER, kind TEXT, proto TEXT,
+  addr TEXT, port INTEGER, reason TEXT, status TEXT DEFAULT 'proposed');
+CREATE TABLE IF NOT EXISTS mutes(app TEXT, addr TEXT, port INTEGER, UNIQUE(app, addr, port));
+CREATE TABLE IF NOT EXISTS outbox(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, payload TEXT, sent INTEGER DEFAULT 0);
+"""
+
+
+class Store:
+    def __init__(self, path=None):
+        if path is None:
+            DATA_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+            path = DATA_DIR / "state.db"
+        self.db = sqlite3.connect(path, timeout=15, isolation_level=None)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.executescript(SCHEMA)
+
+    def rows(self, sql, *args):
+        return self.db.execute(sql, args).fetchall()
+
+    def one(self, sql, *args):
+        return self.db.execute(sql, args).fetchone()
+
+    def run(self, sql, *args):
+        return self.db.execute(sql, args)
+
+    def get(self, key, default=None):
+        row = self.one("SELECT value FROM meta WHERE key=?", key)
+        return row["value"] if row else default
+
+    def set(self, key, value):
+        self.run("INSERT OR REPLACE INTO meta VALUES(?,?)", key, str(value))
+
+    def mark_seen(self, kind, key):
+        """Record a sighting; True if it is the first one."""
+        return self.run("INSERT OR IGNORE INTO seen VALUES(?,?,?)",
+                        kind, key, time.time()).rowcount == 1
+
+    def is_muted(self, app, addr, port):
+        return self.one(
+            "SELECT 1 FROM mutes WHERE app=? AND (addr='' OR (addr=? AND port=?))",
+            app, addr, port) is not None
+
+    def add_event(self, now, dedupe, app, score, data):
+        return self.run("INSERT INTO events(ts,dedupe,app,score,data) VALUES(?,?,?,?,?)",
+                        now, dedupe, app, score, json.dumps(data)).lastrowid
+
+    def queue_alert(self, payload):
+        self.run("INSERT INTO outbox(ts,payload) VALUES(?,?)", time.time(), json.dumps(payload))

@@ -1,0 +1,243 @@
+"""Command line."""
+import argparse
+import getpass
+import json
+import logging
+import os
+import plistlib
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from . import agent, config, llm, notify, pf
+from .store import Store
+
+LABEL = "local.smartfw.agent"
+PLIST = Path(f"~/Library/LaunchAgents/{LABEL}.plist").expanduser()
+LOG = Path("~/Library/Logs/smartfw.log").expanduser()
+
+
+def cmd_run(args, cfg):
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    agent.run(cfg)
+
+
+def cmd_status(args, cfg):
+    s = Store()
+    beat = float(s.get("heartbeat", 0))
+    age = time.time() - beat
+    print("Agent:     " + ("running" if age < 60 else
+                           f"NOT running (last seen {time.ctime(beat)})" if beat else "never started"))
+    if start := s.get("learning_started"):
+        left = float(start) + cfg.learning_minutes * 60 - time.time()
+        print("Baseline:  " + (f"learning, {left / 60:.0f} min left" if left > 0 else "learned"))
+    try:
+        print(f"LM Studio: ready ({llm.pick_model(cfg)})")
+    except llm.LLMUnavailable as e:
+        print(f"LM Studio: NOT available: {e}")
+    print("Slack:     " + ("set up" if config.slack_webhook() else "NOT set up (run: smartfw slack)"))
+    n = {r["status"]: r["n"] for r in s.rows("SELECT status, count(*) n FROM filters GROUP BY status")}
+    waiting = s.one("SELECT count(*) n FROM events WHERE status='pending'")["n"]
+    unsent = s.one("SELECT count(*) n FROM outbox WHERE sent=0")["n"]
+    print(f"Events:    {waiting} waiting for analysis; {unsent} alert(s) not yet sent to Slack")
+    print(f"Filters:   {n.get('active', 0)} active, {n.get('proposed', 0)} waiting for your decision")
+    if lapsed := agent.blocks_lapsed(s):
+        print(f"WARNING:   {lapsed} block(s) lapsed at the last restart. Run: smartfw apply")
+
+
+def cmd_events(args, cfg):
+    for r in reversed(Store().rows("SELECT * FROM events ORDER BY id DESC LIMIT ?", args.limit)):
+        e = json.loads(r["data"])
+        print(f"#{r['id']} {time.strftime('%m-%d %H:%M', time.localtime(r['ts']))} "
+              f"score {r['score']} [{r['verdict'] or r['status']}] {e['program']} {notify.endpoint(e)}")
+        print(f"    {r['reason'] or '; '.join(e['signals'])}")
+
+
+def cmd_filters(args, cfg):
+    rows = Store().rows("SELECT * FROM filters" + ("" if args.all else
+                        " WHERE status IN ('proposed','active')") + " ORDER BY id")
+    for r in rows:
+        print(f"{r['id']:>4} {r['status']:<9} block {pf.describe(r)}  (event {r['event_id']}: {r['reason']})")
+    if not rows:
+        print("No filters.")
+
+
+def _filter(store, fid, *statuses):
+    row = store.one("SELECT * FROM filters WHERE id=?", fid)
+    if row is None or row["status"] not in statuses:
+        raise SystemExit(f"Filter {fid} is {row['status'] if row else 'unknown'}; expected {' or '.join(statuses)}.")
+    return row
+
+
+def _active(store):
+    return store.rows("SELECT * FROM filters WHERE status='active' ORDER BY id")
+
+
+def cmd_approve(args, cfg):
+    s = Store()
+    new = [_filter(s, i, "proposed", "rejected", "removed") for i in dict.fromkeys(args.id)]
+    for f in new:
+        print(f"Blocking {pf.describe(f)}")
+    pf.apply([*_active(s), *new])       # the database changes only if pf accepted the rules
+    for f in new:
+        s.run("UPDATE filters SET status='active' WHERE id=?", f["id"])
+    s.set("pf_applied", time.time())
+    print("Active.")
+
+
+def cmd_reject(args, cfg):
+    s = Store()
+    for i in args.id:
+        f = _filter(s, i, "proposed")
+        s.run("UPDATE filters SET status='rejected' WHERE id=?", i)
+        ev = s.one("SELECT app, data FROM events WHERE id=?", f["event_id"])
+        e = json.loads(ev["data"])
+        s.run("INSERT OR IGNORE INTO mutes VALUES(?,?,?)", ev["app"], e["remote_addr"],
+              e["remote_port"] or e["local_port"])
+        print(f"Rejected {i}. This program will not be reported again for this destination.")
+
+
+def cmd_unblock(args, cfg):
+    s = Store()
+    _filter(s, args.id, "active")
+    pf.apply([f for f in _active(s) if f["id"] != args.id])
+    s.run("UPDATE filters SET status='removed' WHERE id=?", args.id)
+    s.set("pf_applied", time.time())
+    print("Unblocked.")
+
+
+def cmd_apply(args, cfg):
+    s = Store()
+    pf.apply(_active(s))
+    s.set("pf_applied", time.time())
+    print("Rules now loaded in pf:\n" + (pf.live_rules() or "(none)"))
+
+
+def cmd_off(args, cfg):
+    s = Store()
+    pf.apply([])
+    s.run("UPDATE filters SET status='removed' WHERE status='active'")
+    print("All smartfw blocks removed.")
+
+
+def cmd_mute(args, cfg):
+    s = Store()
+    ev = s.one("SELECT app FROM events WHERE id=?", args.event_id)
+    if ev is None:
+        raise SystemExit(f"No event {args.event_id}.")
+    s.run("INSERT OR IGNORE INTO mutes VALUES(?,'',0)", ev["app"])
+    print(f"Ignoring everything from {ev['app']}")
+
+
+def cmd_slack(args, cfg):
+    url = getpass.getpass("Slack incoming webhook URL (hidden): ").strip()
+    if not url.startswith("https://hooks.slack.com/"):
+        raise SystemExit("That is not a Slack webhook URL (https://hooks.slack.com/...).")
+    try:
+        notify.post_slack(url, notify.notice("smartfw is connected. Alerts will arrive here."))
+    except OSError as e:
+        raise SystemExit(f"Slack refused the message, so nothing was saved: {e}")
+    # Fed through stdin so the secret does not appear in the process list.
+    command = (f'add-generic-password -U -a "{getpass.getuser()}" '
+               f'-s "{config.KEYCHAIN_SERVICE}" -w "{url}"\n')
+    r = subprocess.run(["/usr/bin/security", "-i"], input=command, capture_output=True, text=True)
+    if config.slack_webhook() != url:
+        raise SystemExit(f"Could not save to the Keychain: {r.stderr.strip()}")
+    print("Saved to your Keychain. A test message is in Slack.")
+
+
+def cmd_test(args, cfg):
+    """A made-up reverse shell through the real AI and Slack, using a throwaway database."""
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    with tempfile.TemporaryDirectory() as d:
+        s = Store(Path(d) / "test.db")
+        for score, data in (
+            (12, {"kind": "outbound", "program": "/private/tmp/.cache/updater", "pid": 4242,
+                  "parent": "/bin/bash", "signature": "unsigned", "signer": "", "proto": "tcp",
+                  "remote_addr": "203.0.113.66", "remote_port": 4444, "local_port": 51000,
+                  "bytes_in": 900, "bytes_out": 48000,
+                  "signals": ["program runs from a temporary or download folder",
+                              "program is not code-signed",
+                              "port 4444 is often used by remote shells, Tor, IRC or miners"]}),
+            (3, {"kind": "outbound", "program": "/opt/homebrew/bin/git-lfs", "pid": 4243,
+                 "parent": "/opt/homebrew/bin/git", "signature": "adhoc", "signer": "", "proto": "tcp",
+                 "remote_addr": "140.82.112.3", "remote_port": 443, "local_port": 51001,
+                 "bytes_in": 90000, "bytes_out": 2000,
+                 "signals": ["first time this program has contacted the internet",
+                             "program has only an ad-hoc signature"]})):
+            s.add_event(time.time(), str(score), data["program"], score, data)
+        print(f"Asking {llm.pick_model(cfg)} ...")
+        started = time.time()
+        agent.Analyst(cfg, s).run_batch()
+        print(f"Analysis took {time.time() - started:.0f}s")
+        for f in s.rows("SELECT * FROM filters"):
+            print(f"AI asked to block {pf.describe(f)}: {f['reason']}")
+        row = s.one("SELECT payload FROM outbox ORDER BY id DESC")
+        if row is None:
+            raise SystemExit("FAILED: no alert was produced for an obvious reverse shell.")
+        payload = json.loads(row["payload"])
+        payload["text"] = "[TEST] " + payload["text"]
+        payload["blocks"].insert(0, notify._plain("TEST: made-up activity. The commands below will not work."))
+        if url := config.slack_webhook():
+            notify.post_slack(url, payload)
+            print("Test alert sent to Slack.")
+        else:
+            print("Slack is not set up, so the alert was not sent. Run: smartfw slack")
+
+
+def cmd_install(args, cfg):
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    PLIST.parent.mkdir(parents=True, exist_ok=True)
+    PLIST.write_bytes(plistlib.dumps({
+        "Label": LABEL, "ProgramArguments": [sys.executable, str(config.LAUNCHER), "run"],
+        "RunAtLoad": True, "KeepAlive": True, "ProcessType": "Background",
+        "StandardOutPath": str(LOG), "StandardErrorPath": str(LOG)}))
+    domain = f"gui/{os.getuid()}"
+    subprocess.run(["/bin/launchctl", "bootout", f"{domain}/{LABEL}"], capture_output=True)
+    for _ in range(10):     # bootout finishes asynchronously
+        r = subprocess.run(["/bin/launchctl", "bootstrap", domain, str(PLIST)],
+                           capture_output=True, text=True)
+        if r.returncode == 0:
+            print(f"Running, and will start at login. Log: {LOG}")
+            return
+        time.sleep(0.5)
+    raise SystemExit(f"launchctl failed: {r.stderr.strip()}")
+
+
+def cmd_uninstall(args, cfg):
+    subprocess.run(["/bin/launchctl", "bootout", f"gui/{os.getuid()}/{LABEL}"], capture_output=True)
+    PLIST.unlink(missing_ok=True)
+    print("Agent stopped and removed. Existing blocks stay until restart, or run: smartfw off")
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="smartfw", description="AI-assisted network watcher for macOS")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def add(name, fn, text):
+        c = sub.add_parser(name, help=text)
+        c.set_defaults(fn=fn)
+        return c
+    add("slack", cmd_slack, "connect Slack (stores the webhook in your Keychain)")
+    add("test", cmd_test, "send made-up suspicious activity through the AI and Slack")
+    add("install", cmd_install, "run in the background from now on")
+    add("uninstall", cmd_uninstall, "stop running in the background")
+    add("run", cmd_run, "run in this terminal")
+    add("status", cmd_status, "show health")
+    add("events", cmd_events, "list recent events").add_argument("-n", "--limit", type=int, default=20)
+    add("filters", cmd_filters, "list proposed and active blocks").add_argument("--all", action="store_true")
+    add("approve", cmd_approve, "apply proposed blocks (asks for sudo)").add_argument("id", type=int, nargs="+")
+    add("reject", cmd_reject, "decline proposed blocks").add_argument("id", type=int, nargs="+")
+    add("unblock", cmd_unblock, "remove one active block").add_argument("id", type=int)
+    add("apply", cmd_apply, "reload active blocks, e.g. after a restart")
+    add("off", cmd_off, "remove all blocks")
+    add("mute", cmd_mute, "ignore the program behind an event").add_argument("event_id", type=int)
+    args = p.parse_args(argv)
+    if os.geteuid() == 0:
+        raise SystemExit("Run smartfw as yourself, without sudo. It asks for sudo when it needs it.")
+    try:
+        return args.fn(args, config.load())
+    except (config.ConfigError, pf.PfError, llm.LLMUnavailable) as e:
+        raise SystemExit(f"Error: {e}")
