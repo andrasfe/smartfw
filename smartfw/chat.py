@@ -11,6 +11,7 @@ What goes into the model's limited context, and why:
 
 The model cannot change anything. It can only offer buttons, which the owner has to press.
 """
+import html
 import ipaddress
 import json
 import logging
@@ -60,7 +61,9 @@ sees addresses, ports, programs and byte counts, never content. Fixed rules scor
 only events scoring 3 or more are recorded, and a local AI judges them benign, suspicious or malicious. \
 So "no events" means nothing unusual was recorded, not that nothing happened. For the first hour it \
 learned what is normal. Blocks apply to an address or port for the whole Mac, not to one program. A \
-clearly malicious event can be blocked automatically if the owner enabled that.
+clearly malicious event can be blocked automatically if the owner enabled that. It also checks the Mac \
+every 5 minutes and reports a filling disk, memory shortage, overheating, a program stuck at full CPU, \
+and apps that keep crashing.
 
 Commands the owner can type in Slack:
 {slackbot.HELP}
@@ -260,7 +263,8 @@ class Toolbox:
                            self.store.rows("SELECT * FROM filters ORDER BY id DESC LIMIT 30")]}
 
     def mac_health(self):
-        return mac.health()
+        problems = self.store.rows("SELECT id, title, detail FROM health WHERE state='open'")
+        return {**mac.health(), "problems_already_reported": [dict(r) for r in problems]}
 
     def mac_processes(self, sort="cpu", name="", limit=10):
         return mac.processes(sort, name, limit)
@@ -394,11 +398,14 @@ class Chat:
         if latest:
             lines.append("Latest flagged: " + json.dumps(
                 [{k: b[k] for k in ("event_id", "time", "program", "verdict", "blocks")} for b in map(box._brief, latest)]))
-        alert = self.store.one("SELECT events FROM outbox WHERE slack_ts=?", thread) if thread else None
-        if alert and alert["events"]:
+        alert = self.store.one("SELECT events, payload FROM outbox WHERE slack_ts=?", thread) if thread else None
+        events = json.loads(alert["events"] or "[]") if alert else []
+        if events:
             lines.append("The owner is replying in the thread of this alert, so \"this\" means:")
-            lines += [box.call("event_details", json.dumps({"event_id": i}))
-                      for i in json.loads(alert["events"])[:4]]
+            lines += [box.call("event_details", json.dumps({"event_id": i})) for i in events[:4]]
+        elif alert:
+            lines.append("The owner is replying in the thread of this message, so \"this\" means: "
+                         + html.unescape(json.loads(alert["payload"])["text"])[:1500])
         return "\n".join(lines)
 
     def compose(self, conv, question, thread, budget):

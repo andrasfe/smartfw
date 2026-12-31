@@ -202,6 +202,34 @@ def cmd_mute(args, cfg):
     print(f"Ignoring everything from {ev['app']}")
 
 
+def cmd_health(args, cfg):
+    rows = Store().rows("SELECT * FROM health WHERE state!='over' ORDER BY id")
+    current = [r for r in rows if r["state"] == "open"]
+    if not cfg.health:
+        print("Health alerts are turned off in the settings.")
+    elif not current:
+        print("No problems found with this Mac.")
+    for r in current:
+        print(f"#{r['id']} {r['title']} (since {time.strftime('%m-%d %H:%M', time.localtime(r['since']))})\n   {r['detail']}")
+    if quiet := [f"#{r['id']} {r['title']}" for r in rows if r["state"] == "quiet"]:
+        print("Not reported, as you asked: " + "; ".join(quiet))
+
+
+def _set_health(number, state):
+    s = Store()
+    if not s.run("UPDATE health SET state=?, alerted=0 WHERE id=?", state, number).rowcount:
+        raise SystemExit(f"No health problem {number}.")
+    return s.one("SELECT title FROM health WHERE id=?", number)["title"]
+
+
+def cmd_quiet(args, cfg):
+    print(f"Will not report this again: {_set_health(args.id, 'quiet')}. Undo: watch {args.id}")
+
+
+def cmd_watch(args, cfg):
+    print(f"Will report this again if it happens: {_set_health(args.id, 'over')}")
+
+
 def cmd_slack(args, cfg):
     url = getpass.getpass("Slack incoming webhook URL (hidden): ").strip()
     if not url.startswith("https://hooks.slack.com/"):
@@ -362,6 +390,9 @@ def main(argv=None):
     add("disable-blocking", cmd_disable_blocking, "remove all blocks and go back to alerts only")
     add("off", cmd_off, "remove all blocks")
     add("mute", cmd_mute, "ignore the program behind an event").add_argument("event_id", type=int)
+    add("health", cmd_health, "list problems with the Mac itself")
+    add("quiet", cmd_quiet, "never report a health problem again").add_argument("id", type=int)
+    add("watch", cmd_watch, "report a silenced health problem again").add_argument("id", type=int)
     args = p.parse_args(argv)
     if os.geteuid() == 0:
         raise SystemExit("Run smartfw as yourself, without sudo. It asks for your password when it needs it.")

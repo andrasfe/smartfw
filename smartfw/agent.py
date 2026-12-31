@@ -1,4 +1,5 @@
-"""The background agent: one thread watches, one thread analyses and alerts."""
+"""The background agent: threads that watch the network, analyse and alert, watch the Mac's health,
+and listen to Slack."""
 import json
 import logging
 import os
@@ -6,7 +7,7 @@ import socket
 import threading
 import time
 
-from . import llm, notify, pf, slackbot
+from . import health, llm, notify, pf, slackbot
 from .collect import ProcessTable, snapshot
 from .detect import Detector, scope
 from .store import Store
@@ -177,6 +178,8 @@ def run(cfg):
     worker = threading.Thread(target=_analysis_loop, args=(cfg, stop), daemon=True)
     worker.start()
     threading.Thread(target=slackbot.listen, args=(cfg, Store, stop), daemon=True).start()
+    if cfg.health:
+        threading.Thread(target=health.watch, args=(cfg, Store, stop), daemon=True).start()
     left = (detector.learning_until - time.time()) / 60
     log.info("watching%s", f"; learning what is normal for {left:.0f} more min" if left > 0 else "")
     errors = 0

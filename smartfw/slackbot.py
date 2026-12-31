@@ -34,7 +34,7 @@ PAIR_SECONDS = 600
 # name -> (fewest, most) numeric arguments
 COMMANDS = {"status": (0, 0), "events": (0, 1), "filters": (0, 0), "approve": (1, 10),
             "reject": (1, 10), "unblock": (1, 10), "mute": (1, 1), "off": (0, 0),
-            "notes": (0, 0), "keep": (1, 1), "forget": (1, 1)}
+            "health": (0, 0), "quiet": (1, 1), "watch": (1, 1), "notes": (0, 0), "keep": (1, 1), "forget": (1, 1)}
 HELP = """status       is everything working?
 events 5     the last 5 events
 filters      proposed and active blocks
@@ -43,6 +43,9 @@ reject 7     decline block 7
 unblock 7    remove block 7
 off          remove all blocks
 mute 12      ignore the program behind event 12
+health       problems with the Mac itself
+quiet 4      never report health problem 4 again
+watch 4      report health problem 4 again
 remember ... save a note about your setup
 notes        your saved notes
 forget 3     delete note 3"""

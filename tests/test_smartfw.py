@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
-from smartfw import agent, chat, cli, config, investigate, llm, mac, notify, pf, slackbot
+from smartfw import agent, chat, cli, config, health, investigate, llm, mac, notify, pf, slackbot
 from smartfw.collect import Flow, Process, parse_codesign, parse_nettop
 from smartfw.detect import Detector, app_key, scope
 from smartfw.store import Store
@@ -465,7 +465,8 @@ class SlackControlTests(Base):
 
     def test_command_parsing(self):
         good = {"Status": ["status"], "`~/smartfw/bin/smartfw approve 7`": ["approve", "7"],
-                "reject #7 8": ["reject", "7", "8"], "events": ["events"], "off": ["off"]}
+                "reject #7 8": ["reject", "7", "8"], "events": ["events"], "off": ["off"],
+                "quiet 4": ["quiet", "4"], "health": ["health"]}
         for text, want in good.items():
             self.assertEqual(slackbot.parse_command(text), want)
         for text in ("", "approve", "approve x", "approve 1; rm", "approve --help", "mute 1 2", "run",
@@ -736,6 +737,132 @@ class MacTests(unittest.TestCase):
             h = mac.health()
         self.assertIn("unavailable", h["disk"])
         self.assertGreater(h["memory"]["total_gb"], 0)
+
+
+class HealthTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.free, self.level, self.hot, self.procs, self.found = 500, 1, 0, {}, []
+        for name, fake in (("pressure", lambda: self.level), ("heat", lambda: self.hot),
+                           ("cpu_times", lambda: self.procs), ("crashing", lambda now: self.found)):
+            self.patch(health, name, fake)
+        self.patch(mac, "_disk", lambda: {"free_gb": self.free, "total_gb": 1000, "free_percent": 1})
+        self.patch(mac, "_read", lambda *a: "")
+        self.watcher, self.now = health.Watcher(self.cfg, self.store), 1e9
+
+    def patch(self, target, name, fake):
+        p = mock.patch.object(target, name, fake)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def step(self, times=1, seconds=300, **busy):
+        """Checks, with each program using that share of a core since the last check."""
+        for _ in range(times):
+            self.now += seconds
+            for name, share in busy.items():
+                age, used = self.procs.get((1, "/bin/" + name), (0, 0))
+                self.procs = {**self.procs, (1, "/bin/" + name): (age + seconds, used + share * seconds)}
+            self.watcher.check(self.now)
+        return [json.loads(r["payload"])["text"] for r in self.store.rows("SELECT payload FROM outbox ORDER BY id")]
+
+    def state(self):
+        return {r["key"]: r["state"] for r in self.store.rows("SELECT key, state FROM health")}
+
+    def test_healthy_mac_is_silent(self):
+        self.assertEqual(self.step(30, app=0.5), [])
+
+    def test_disk_is_reported_once_and_again_only_after_a_day(self):
+        self.free = 40
+        self.assertEqual(len(self.step(5)), 1)
+        self.free = 52      # inside the margin
+        self.step()
+        self.assertEqual(self.state()["disk"], "open")
+        self.free = 100
+        self.step()
+        self.assertEqual(self.state()["disk"], "over")
+        self.free = 40
+        self.assertEqual(len(self.step(5)), 1)
+        self.assertEqual(len(self.step(1, 86400)), 2)   # it lasted, so the held-back report is sent
+        self.free = 9
+        self.assertIn("almost full", self.step()[-1])
+
+    def test_quiet_and_watch(self):
+        self.free = 40
+        self.step()
+        self.store.run("UPDATE health SET state='quiet'")
+        self.assertEqual(len(self.step(3, 90000)), 1)
+        self.store.run("UPDATE health SET state='over', alerted=0")
+        self.assertEqual(len(self.step()), 2)
+
+    def test_memory_and_heat_must_last(self):
+        self.level = self.hot = 2
+        self.assertEqual(self.step(), [])
+        self.level = self.hot = 0
+        self.assertEqual(self.step(), [])
+        self.level = self.hot = 2
+        self.assertEqual(len(self.step(2)), 2)
+
+    def test_stuck_program(self):
+        self.assertEqual(self.step(3, build=0.2), [])
+        self.assertEqual(self.step(11, build=1.0), [])
+        self.assertIn("build is keeping", self.step(1, build=1.0)[0])
+        self.step(1, build=0.1)
+        self.assertEqual(self.state(), {"cpu:/bin/build": "over"})
+
+    def test_program_stuck_before_smartfw_started_and_restart(self):
+        self.procs = {(1, "/bin/java"): (9e5, 9e5)}
+        self.assertEqual(self.step(1, java=1.0), [])
+        self.assertEqual(len(self.step(1, java=1.0)), 1)
+        self.watcher = health.Watcher(self.cfg, self.store)
+        self.assertEqual(len(self.step(3, java=1.0)), 1)
+        self.assertEqual(self.state(), {"cpu:/bin/java": "open"})
+
+    def test_sleep_does_not_count_as_busy(self):
+        self.step(11, build=1.0)
+        self.assertEqual(self.step(1, 40000, build=0.0), [])
+        self.assertEqual(self.step(5, build=1.0), [])
+
+    def test_crashes(self):
+        self.found = [("App", 4, False, {"time": "t", "cause": "c"}), ("panic-full", 1, True, {"time": "t"})]
+        self.assertEqual(len(self.step(20)), 2)
+        self.found = []
+        self.step(12)
+        self.assertEqual(set(self.state().values()), {"over"})
+
+    def test_which_crashes_count(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(mac, "REPORT_DIRS", (Path(d),)):
+            for name, path, n in (("App", "/Applications/App.app/Contents/MacOS/App", 3), ("Few", "/Applications/F.app/F", 2),
+                                  ("mytest", "/private/tmp/mytest", 9)):
+                for i in range(n):
+                    (Path(d) / f"{name}-2026-12-30-08450{i}.ips").write_text(
+                        '{"bug_type":"309"}\n' + json.dumps({"procPath": path}))
+            (Path(d) / "panic-full-2026-12-30-084509.0002.panic").write_text("{}")
+            self.assertEqual({c[0] for c in REAL_CRASHING(health.time.time())}, {"App", "panic-full"})
+
+    def test_one_failing_check_does_not_stop_the_rest(self):
+        self.free = 40
+        with mock.patch.object(health, "cpu_times", side_effect=OSError), self.assertLogs("smartfw", "ERROR"):
+            self.assertEqual(len(self.step()), 1)
+
+    def test_time_format(self):
+        self.assertEqual([health.seconds(t) for t in ("00:05", "37687:18.92", "16-18:17:47")],
+                         [5, 2261238.92, 1448267])
+
+    def test_alert_button_and_thread(self):
+        self.free = 40
+        self.step()
+        sent = []
+        with mock.patch.object(notify, "desktop"):
+            notify.deliver(self.store, lambda s: lambda p: sent.append(notify.route(p, True)) or {"ts": "9.9"})
+        button = sent[0]["blocks"][-1]["elements"][0]
+        self.assertEqual(slackbot.parse_command(button["value"]), ["quiet", "1"])
+        asked = []
+        chat.Chat(self.cfg, self.store, lambda c, m, *a: asked.append(m) or ({"content": "ok"}, 0),
+                  lambda c: 90000).answer("what should I do?", thread="9.9")
+        self.assertIn("40 GB of 1000 GB", asked[0][-1]["content"])
+
+
+REAL_CRASHING = health.crashing
 
 
 class StoreTests(unittest.TestCase):

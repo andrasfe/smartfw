@@ -48,6 +48,10 @@ class Config:
     # "suspicious" (everything the AI flags; expect wrong blocks) or "off"
     auto_block: str = "malicious"
     auto_block_max_hour: int = 10
+    # Problems with the Mac itself
+    health: bool = True
+    health_disk_gb: float = 50          # tell me below this much free space, and again below a fifth of it
+    health_cpu_minutes: float = 60      # tell me when a program fills a CPU core for this long
     # Chatbot in Slack
     chat: bool = True
     chat_context_tokens: int = 24000    # most to send per question; more is slower

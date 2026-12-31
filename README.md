@@ -72,6 +72,18 @@ Only your Slack user, in that channel, is obeyed. Removing blocks from Slack als
 without your password, including by other software running as you. `slack-control --off` undoes
 the pairing.
 
+## Health alerts
+
+Every 5 minutes fixed rules, not the AI, check the Mac itself. You get one message when:
+
+- less than 50 GB of disk is free, and again below 10 GB;
+- memory runs short, or heat makes macOS slow the Mac down;
+- one program fills a CPU core for an hour;
+- an app or a part of macOS crashes 3 times in a day, or the whole Mac crashes.
+
+Press **Don't tell me again** to silence one, or reply in its thread to ask about it. Settings:
+`health_disk_gb`, `health_cpu_minutes`, and `health = false` to turn this off.
+
 ## Daily use
 
 | Command | Effect |
@@ -87,6 +99,8 @@ the pairing.
 | `smartfw check-blocking` | Prove that blocking works, using example.com |
 | `smartfw disable-blocking` | Remove all blocks and the helper; alerts only |
 | `smartfw mute 12` | Ignore the program behind event 12 |
+| `smartfw health` | Problems with the Mac itself |
+| `smartfw quiet 4` / `smartfw watch 4` | Stop / resume reporting health problem 4 |
 | `smartfw uninstall` | Stop running in the background |
 
 ## What gets sent to the AI
